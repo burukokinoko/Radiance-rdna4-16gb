@@ -1684,18 +1684,20 @@ static const int32_t kTreeParents16[16] = { -1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 1, 2,
  * its own query over the committed keys and then its root path's, in path order. One sequence,
  * 16 rows at h256/gqa6 -- six waves, past the chain rows' band -- over a context that leaves the
  * block straddling pages. */
-static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dtype) {
+static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dtype,
+                           int64_t head_dim = 256, int64_t gqa = 6, int64_t window = 0) {
     if (!sel(name)) return;
     const RadKernelInfo* r = find(pl, name);
     char nm[160];
     std::snprintf(nm, sizeof nm, "%s: each row sees the committed keys and its ancestors", name);
     if (!r) { ok(nm, false, "row absent"); return; }
-    const int64_t head_dim = 256, gqa = 6, kv_heads = 2, q_heads = kv_heads * gqa, bs = 16;
+    const int64_t kv_heads = 2, q_heads = kv_heads * gqa, bs = 16;
     const int64_t q_len = 16, ctx = 1000 + 9, base = ctx - q_len;
     const int64_t max_blocks = (ctx + bs - 1) / bs;
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
-    const uint32_t kvdt = kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
+                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
@@ -1722,7 +1724,7 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
     if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
     absent(ts[6]);
     std::vector<RadParam> ps = { PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa),
-        PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+        PI("block_size", bs), PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"),
         PS("kv_dtype", kv_dtype) };
     run_case(r, ts, ps);
     auto oh = dget<uint16_t>(d_out, qh.size());
@@ -1746,11 +1748,12 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
             float o[512], plain[512];
             const uint16_t* qp = &qh[(size_t)((row * q_heads + h) * head_dim)];
             attn_oracle_one(qp, pk.data(), kv_is_fp8, head_dim, kv_heads, bs, h / gqa, bt.data(),
-                            max_blocks, (int)(base + (int64_t)path.size()), 1.0f, 1.0f, 1, 0,
-                            scale, 1, 0, o, kvq);
+                            max_blocks, (int)(base + (int64_t)path.size()), 1.0f, 1.0f, 1,
+                            (int)window, scale, 1, 0, o, kvq);
             /* ...and what the chain's mask would give the row, which a branch must differ from */
             attn_oracle_one(qp, kv.data(), kv_is_fp8, head_dim, kv_heads, bs, h / gqa, bt.data(),
-                            max_blocks, (int)ctx, 1.0f, 1.0f, 1, 0, scale, q_len, row, plain, kvq);
+                            max_blocks, (int)ctx, 1.0f, 1.0f, 1, (int)window, scale, q_len, row,
+                            plain, kvq);
             for (int64_t d = 0; d < head_dim; ++d) {
                 const float got = h_bf16(oh[(size_t)((row * q_heads + h) * head_dim + d)]);
                 const float diff = std::fabs(got - o[d]);
@@ -17491,6 +17494,50 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
         check_res(qh, rh, RAD_I8, "rmsnorm_had_quant_i8g residual vs add + rmsnorm + had_quant_act_i8g",
                   "rmsnorm_had_quant_i8g residual is byte-identical to add + rmsnorm + had_quant_act_i8g",
                   "rmsnorm_had_quant_i8g leaves the same residual behind");
+    if (const RadKernelInfo* rph = find(pl, "rmsnorm_post_had_quant_i8g"); qh && rph) {
+        std::vector<float> hwp((size_t)K);
+        for (int64_t c = 0; c < K; ++c) hwp[(size_t)c] = 0.08f * std::cos(0.017f * (float)c);
+        void* d_wp = dput(hwp);
+        if (d_wp) {
+            dput_into(d_r[0], hr);
+            dput_into(d_r[1], hr);
+            const double post_eps = 1e-8;
+            const std::vector<RadParam> p_post = { PI("M", M), PI("n", K), PF("eps", post_eps),
+                                                   PF("wadd", 1.0), PS("dtype", "bf16") };
+            const std::vector<RadParam> p_pre = { PI("M", M), PI("n", K), PF("eps", 1e-5),
+                                                  PF("wadd", 1.0), PS("dtype", "bf16") };
+            const std::vector<RadParam> p_rph = { PI("M", M), PI("n", K), PF("eps", 1e-5),
+                                                  PF("post_eps", post_eps), PF("wadd", 1.0),
+                                                  PI("group", 128), PS("dtype", "bf16") };
+            int rc = launch_row(nrm, { T(d_x, RAD_BF16, { M, K }), T(d_wp, RAD_F32, { K }),
+                                       T(d_y[0], RAD_BF16, { M, K }) }, p_post);
+            if (rc == RAD_OK)
+                rc = launch_row(ad, { T(d_r[0], RAD_BF16, { M, K }), T(d_y[0], RAD_BF16, { M, K }),
+                                      T(d_r[0], RAD_BF16, { M, K }) }, p_mk);
+            if (rc == RAD_OK)
+                rc = launch_row(nrm, { T(d_r[0], RAD_BF16, { M, K }), T(d_w, RAD_F32, { K }),
+                                       T(d_y[0], RAD_BF16, { M, K }) }, p_pre);
+            if (rc == RAD_OK)
+                rc = launch_row(qh, { T(d_y[0], RAD_BF16, { M, K }), T(d_q[0], RAD_I8, { M, K }),
+                                      T(d_s[0], RAD_F32, { M, nkb }) }, p_q);
+            if (rc == RAD_OK)
+                rc = launch_row(rph, { T(d_x, RAD_BF16, { M, K }), T(d_r[1], RAD_BF16, { M, K }),
+                                       T(d_w, RAD_F32, { K }), T(d_wp, RAD_F32, { K }),
+                                       T(d_q[1], RAD_I8, { M, K }), T(d_s[1], RAD_F32, { M, nkb }),
+                                       T(d_y[1], RAD_BF16, { M, K }) }, p_rph);
+            if (rc != RAD_OK) {
+                ok("rmsnorm_post_had_quant_i8g vs rmsnorm + add + rmsnorm + had_quant_act_i8g",
+                   false, "rc=" + std::to_string(rc));
+            } else {
+                same("rmsnorm_post_had_quant_i8g is byte-identical to rmsnorm + add + rmsnorm + had_quant_act_i8g");
+                auto r0 = dget<uint16_t>(d_r[0], (size_t)M * K), r1 = dget<uint16_t>(d_r[1], (size_t)M * K);
+                int nd = 0;
+                for (size_t i = 0; i < r0.size(); ++i) nd += r0[i] != r1[i];
+                ok("rmsnorm_post_had_quant_i8g leaves the same residual behind", nd == 0,
+                   "differs " + std::to_string(nd));
+            }
+        }
+    }
 }
 
 /* ---- gelu_mul_quant_i8, against gelu_mul + quant_act_i8 -------------------------------------
@@ -17689,18 +17736,25 @@ static void qkv_norm_rope_numeric(const Plugin& pl) {
                "differs " + std::to_string(nd) + ", changed from the input " + std::to_string(moved));
 
             /* --- and with kv_store folded in (qkv_norm_rope_kv_store): the pair (the prologue's
-             * output above, then kv_store) against the one launch from the same inputs, at both
-             * cache widths. Slots are unique with one row's negative (padding, which stores
+             * output above, then kv_store) against the one launch from the same inputs, at every
+             * supported cache dtype. Slots are unique with one row's negative (padding, which stores
              * nothing), and the caches start marked, so a stray or a missing store shows. --- */
-            for (const bool f8 : { true, false }) {
-                const RadKernelInfo* ks = find(pl, f8 ? "kv_store_i8" : "kv_store_bf16");
-                const RadKernelInfo* fk = find(pl, f8 ? "qkv_norm_rope_kv_store_i8"
-                                                      : cl.hd == 128 ? "qkv_norm_rope_kv_store_h128_bf16"
-                                                                     : "qkv_norm_rope_kv_store_bf16");
-                const std::string w2 = what + (f8 ? " + kv_store_i8" : " + kv_store_bf16");
+            for (const int mode : { 0, 1, 2, 3 }) {
+                if (mode >= 2 && cl.hd != 128 && cl.hd != 256) continue;
+                const char* ks_nm = mode == 0 ? "kv_store_i8" : mode == 1 ? "kv_store_bf16"
+                                  : mode == 2 ? "kv_store_i4r" : "kv_store_i6r";
+                const char* fk_nm = mode == 0 ? "qkv_norm_rope_kv_store_i8"
+                                  : mode == 1 ? (cl.hd == 128 ? "qkv_norm_rope_kv_store_h128_bf16"
+                                                              : "qkv_norm_rope_kv_store_bf16")
+                                  : mode == 2 ? "qkv_norm_rope_kv_store_i4r"
+                                              : "qkv_norm_rope_kv_store_i6r";
+                const RadKernelInfo* ks = find(pl, ks_nm);
+                const RadKernelInfo* fk = find(pl, fk_nm);
+                const std::string w2 = what + " + " + ks_nm;
                 if (!ks || !fk) { ok(w2.c_str(), false, "rows absent"); continue; }
-                const int64_t bs = 16, nb = (M + bs - 1) / bs + 2, esz = f8 ? 1 : 2;
-                const int64_t rowe = f8 ? 2 * cl.hd + 4 : 2 * cl.hd;   /* f8: the int8 cache */
+                const int64_t bs = 16, nb = (M + bs - 1) / bs + 2, esz = mode == 1 ? 2 : 1;
+                const int64_t rowe = mode == 0 ? 2 * cl.hd + 4 : mode == 1 ? 2 * cl.hd
+                                   : mode == 2 ? cl.hd + 4 : cl.hd * 3 / 2 + 4;
                 const size_t cb = (size_t)(nb * cl.nkv * bs * rowe * esz);
                 std::vector<int32_t> hs((size_t)M);
                 for (int64_t m = 0; m < M; ++m) hs[(size_t)m] = (int32_t)((m * 37 + 3) % (nb * bs));
@@ -17716,8 +17770,10 @@ static void qkv_norm_rope_numeric(const Plugin& pl) {
                 st_memset(dc[0], 0x5A, cb); st_memset(dc[1], 0x5A, cb);
                 dput_into(d3[0], hq); dput_into(d3[1], hk);
                 dput_into(d3[2], hv);
-                const uint32_t kvdt = f8 ? RAD_I8 : RAD_BF16;
-                const char* kvn = f8 ? "i8" : "bf16";
+                const uint32_t kvdt = mode == 0 ? RAD_I8 : mode == 1 ? RAD_BF16
+                                    : mode == 2 ? RAD_I4R : RAD_I6R;
+                const char* kvn = mode == 0 ? "i8" : mode == 1 ? "bf16"
+                                : mode == 2 ? "i4r" : "i6r";
                 int r2 = launch_row(ks, { T(dk[1], RAD_BF16, { M, KD }), T(dv[1], RAD_BF16, { M, KD }),
                                           T(dsl, RAD_I32, { M }),
                                           T(dc[0], kvdt, { nb, cl.nkv, bs, rowe }) },
@@ -40375,6 +40431,36 @@ static void device_phase(const Plugin& pl) {
         }
         attn_tree_case(pl, "attn_tree_decode_h256_gqa6_i8", "i8");
         attn_tree_case(pl, "attn_tree_decode_h256_gqa6_bf16kv", "bf16");
+        /* Muse Glimmer (head_dim 128, gqa 16, 16-token pages) over rotated i4r and i6r caches:
+         * full attention (window 0) and sliding window (window 2048/256), prefill, decode (plain
+         * and verify widths 8/16 covering KLDS=0 and KLDS=1), and tree decode. */
+        for (const char* dt : { "i4r", "i6r" }) {
+            const std::string p16  = fmt("attn_prefill_h128_gqa16_%s", dt);
+            const std::string d16  = fmt("attn_decode_h128_gqa16_%s", dt);
+            const std::string t16  = fmt("attn_tree_decode_h128_gqa16_%s", dt);
+            const std::string p16w = fmt("attn_prefill_h128_gqa16w_%s", dt);
+            const std::string d16w = fmt("attn_decode_h128_gqa16w_%s", dt);
+            const std::string t16w = fmt("attn_tree_decode_h128_gqa16w_%s", dt);
+            const AttnNum rot128[] = {
+                { p16.c_str(),  128, 16, 64,  dt, 0,    256,  16 },
+                { p16.c_str(),  128, 16, 100, dt, 0,    1024, 16 },
+                { p16.c_str(),  128, 16, 64,  dt, 0,    9000, 16 },
+                { d16.c_str(),  128, 16, 1,   dt, 0,    256,  16 },
+                { d16.c_str(),  128, 16, 4,   dt, 0,    256,  16 },
+                { d16.c_str(),  128, 16, 8,   dt, 0,    2048, 16 },
+                { d16.c_str(),  128, 16, 16,  dt, 0,    2048, 16 },
+                { p16w.c_str(), 128, 16, 64,  dt, 2048, 4096, 16 },
+                { p16w.c_str(), 128, 16, 100, dt, 256,  1000, 16 },
+                { d16w.c_str(), 128, 16, 1,   dt, 2048, 4096, 16 },
+                { d16w.c_str(), 128, 16, 4,   dt, 2048, 4096, 16 },
+                { d16w.c_str(), 128, 16, 8,   dt, 2048, 4096, 16 },
+                { d16w.c_str(), 128, 16, 16,  dt, 2048, 4096, 16 },
+            };
+            for (const auto& c : rot128)
+                attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs);
+            attn_tree_case(pl, t16.c_str(), dt, 128, 16, 0);
+            attn_tree_case(pl, t16w.c_str(), dt, 128, 16, 256);
+        }
 
         /* The prefill KV split on every head-256 prefill row and mixed-step halves. */
         static const SplitGeo kSplitG12 = { 12, 1, 4, "r4d_attn_prefill_h256_gqa12_bs4" };
@@ -40401,6 +40487,8 @@ static void device_phase(const Plugin& pl) {
             { &kSplitH128G8, "attn_prefill_h128_gqa8_i8", "i8" },
             { &kSplitH128G8, "attn_prefill_h128_gqa8_bf16kv", "bf16" },
             { &kSplitH128G16, "attn_prefill_h128_gqa16_i8", "i8" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i4r", "i4r" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i6r", "i6r" },
             { &kSplitH128G16, "attn_prefill_h128_gqa16_bf16kv", "bf16" },
         };
         struct SplitSpec { std::vector<SplitSeq> seqs; int force; bool law; int64_t lead = 0, tail = 0, dmax = 0; };
@@ -40439,6 +40527,8 @@ static void device_phase(const Plugin& pl) {
             { &kSplitG4, "attn_prefill_h256_gqa4_i8", "attn_decode_h256_gqa4_i8", "i8" },
             { &kSplitG2Kv2, "attn_prefill_h256_gqa2_i8", "attn_decode_h256_gqa2_i8", "i8" },
             { &kSplitH128G16, "attn_prefill_h128_gqa16_i8", "attn_decode_h128_gqa16_i8", "i8" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i4r", "attn_decode_h128_gqa16_i4r", "i4r" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i6r", "attn_decode_h128_gqa16_i6r", "i6r" },
         };
         for (const auto& mr : mixed_rows)
             for (const auto& c : { std::make_pair(15, 5), std::make_pair(15, 10), std::make_pair(3, 1),
@@ -40450,12 +40540,18 @@ static void device_phase(const Plugin& pl) {
         for (int64_t keys : { 120, 700, 2048 }) {
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 8, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 8, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i4r", 16, "i4r", 8, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i6r", 16, "i6r", 8, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 16, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 16, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i4r", 16, "i4r", 16, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i6r", 16, "i6r", 16, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16", 8, keys);
         }
         attn_verify_sweep(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16");
         attn_verify_sweep(pl, "attn_decode_h128_gqa16_i8", 16, "i8");
+        attn_verify_sweep(pl, "attn_decode_h128_gqa16_i4r", 16, "i4r");
+        attn_verify_sweep(pl, "attn_decode_h128_gqa16_i6r", 16, "i6r");
         attn_verify_sweep(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16");
         /* ...and on Qwen4-35B-A3B's 4-token-page units, gqa 8 and 4, both merge forms, plain and
          * rotated int8 codes, over the bf16, i8, i4r and i6r caches. */
@@ -40468,7 +40564,8 @@ static void device_phase(const Plugin& pl) {
                 }
         for (int sequences : { 3, 24 }) {
             attn_gq_fold_case(pl, sequences, true, true, 0, true, 16, false, 128, 16);
-            attn_gq_fold_case(pl, sequences, false, true, 3, true, 16, false, 128, 16);
+            for (int kvq : { 3, 4, 5 })
+                attn_gq_fold_case(pl, sequences, false, true, kvq, true, 16, false, 128, 16);
         }
         for (int64_t n : { (int64_t)3, (int64_t)24 }) {
             attn_gq_fold_case(pl, n, false, false, 3);
@@ -41639,6 +41736,11 @@ static void device_phase(const Plugin& pl) {
             for (const IqrCase& f : fs)
                 for (const auto& s : kIqrShapes) iqr_gemm_case(pl, f, s[0], s[1], s[2]);
             iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944);
+            /* Multi-chunk N (> kPrefillNChunk = 4096) for both kRowF32 and kBf16 scales. */
+            iqr_gemm_case(pl, { 6, 3, 0, 16, 1, false, true, true }, 278, 5120, 1024);
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 8192, 1024);
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, false }, 278, 5120, 1024);
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, false }, 278, 8192, 1024);
         }
         struct BiasSpec { int64_t M, N, K; int act; bool bias, pitch; bool f32 = false; };
         for (const BiasSpec& s : {
@@ -43211,7 +43313,7 @@ static void device_phase(const Plugin& pl) {
      * rows. */
     if (sel("rmsnorm_quant_fp8") || sel("gated_quant_fp8") || sel("gate_quant_fp8") ||
         sel("gated_had_quant_fp8") || sel("rmsnorm_had_quant_i8g") ||
-        sel("gated_had_quant_i8g")) {
+        sel("rmsnorm_post_had_quant_i8g") || sel("gated_had_quant_i8g")) {
         if (!g_case) std::printf("\nthe fp8 fusions, against the pair each one replaces\n");
         fused_quant_fp8_numeric(pl);
     }
@@ -43224,6 +43326,7 @@ static void device_phase(const Plugin& pl) {
         gelu_mul_quant_i8_numeric(pl, true);
     }
     if (sel("qkv_norm_rope_bf16") || sel("qkv_norm_rope_kv_store_i8") ||
+        sel("qkv_norm_rope_kv_store_i4r") || sel("qkv_norm_rope_kv_store_i6r") ||
         sel("qkv_norm_rope_kv_store_bf16") || sel("qkv_norm_rope_kv_store_h128_bf16")) {
         if (!g_case) std::printf("\nqkv_norm_rope, and with kv_store folded in, against the ops it "
                                  "replaces\n");

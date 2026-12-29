@@ -162,11 +162,10 @@ struct HeadDec {
     /* The lane's four values of each of the tile's 16 rows, packed: bytesum((st * A + Bc) &
      * 0x3F3F3F3F) - 126 a state. */
     __device__ static void rows(const Raw& r, uint32_t A, uint32_t Bc, uint32_t (&w)[16]) {
-        /* a row's four values packed as soon as they are computed: the tile's NT accumulators
-         * leave no room for all 64 at once */
+        /* a row's four values packed via mad_pack4 (zero v_dot4_i32_iu8) */
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) {
-            uint32_t t[4];
+            uint32_t h[4];
 #pragma unroll
             for (uint32_t e = 0; e < 4; ++e) {
                 const uint32_t pos = e * CB + q * B, own = CB - q * B;
@@ -174,10 +173,9 @@ struct HeadDec {
                     L <= own ? field<ND>(r.d, pos, L)
                              : field<ND>(r.d, pos, own) |
                                    ((r.p[e] >> ((e * CB) & 31u)) & ((1u << (L - own)) - 1u)) << own;
-                const uint32_t h = (__umul24(st, A) + Bc) & 0x3F3F3F3Fu;
-                t[e] = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h, false, 0x01010101, -126, false);
+                h[e] = (__umul24(st, A) + Bc) & 0x3F3F3F3Fu;
             }
-            w[15u - q] = pack4(pack2(t[0], t[1]), pack2(t[2], t[3]));
+            w[15u - q] = mad_pack4<false>(h[0], h[1], h[2], h[3]);
         }
     }
 };

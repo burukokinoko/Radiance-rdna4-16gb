@@ -112,7 +112,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
     uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
     const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr,
-    uint32_t w_ld = 0) {
+    uint32_t w_ld = 0, uint32_t c_ld = 0) {
     static_assert(!ROWM || (RB == 0 && !ROWF && SB == kBlock),
                   "the container-form tile is the per-row int8 one");
     static_assert(!ROWF || RB == 0 || RB == 32,
@@ -486,12 +486,13 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     run_block(nkb - 1u, std::false_type{});
 
     // D is [weight row][activation row]: eight consecutive columns of one C row a lane a tile.
+    const uint32_t cld = c_ld ? c_ld : N;
     const uint32_t nbase = n0 + ww * kPTW * 16u + acc_row(lane, 0);
 #pragma unroll
     for (uint32_t j = 0; j < kPTA; ++j) {
         const uint32_t m = m0 + arow + j * 16u + frag_c(lane);
         if (m < M) {
-            uint16_t* const crow = C + (size_t)m * N + nbase;
+            uint16_t* const crow = C + (size_t)m * cld + nbase;
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
                 f8v v = out[i][j];

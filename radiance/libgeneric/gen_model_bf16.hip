@@ -1286,6 +1286,27 @@ static inline bool cast_dt_ok(uint32_t dt) {
            dt == RAD_I64 || dt == RAD_U8 || dt == RAD_I8;
 }
 
+/* Chained 2D bf16 row copy for decode-height intermediate taps (DFlash2), avoiding a
+ * compute-to-SDMA barrier from hipMemcpy2DAsync when the row is chained. */
+template <class CH = GenUnchained>
+__global__ __launch_bounds__(kThreads) void copy_bf16_2d_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+    uint32_t n, uint32_t x_ld, uint32_t y_ld) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    const uint32_t m = blockIdx.x;
+    const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    if ((((uintptr_t)xr | (uintptr_t)yr) & 15u) == 0u && (n & 7u) == 0u) {
+        const uint4* __restrict__ x4 = (const uint4*)xr;
+        uint4* __restrict__ y4 = (uint4*)yr;
+        const uint32_t n4 = n >> 3;
+        for (uint32_t i = threadIdx.x; i < n4; i += kThreads) y4[i] = x4[i];
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += kThreads) yr[i] = xr[i];
+    }
+    if constexpr (CH::on) gen_chain_done();
+}
+
 extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
     const RadTensor* x = gen_opt(a, CS_X), *y = gen_opt(a, CS_Y);
     if (!x || !y) return GEN_NO(RAD_E_INVAL);
@@ -1328,6 +1349,11 @@ extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
     }
     if (M <= 0 || Mx < M) return GEN_NO(RAD_E_SHAPE);
     if (x->dtype == y->dtype && (x->dtype == RAD_BF16 || x->dtype == RAD_F32 || x->dtype == RAD_I32)) {
+        if (x->dtype == RAD_BF16 && M <= 64 && gen_geti_or(a, "chain", 0) != 0) {
+            return gen_emit(s, copy_bf16_2d_kernel<r4dchain>, dim3((uint32_t)M), dim3(kThreads), 0,
+                            (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(y),
+                            (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
+        }
         const size_t es = x->dtype == RAD_BF16 ? 2u : 4u;
         return hipMemcpy2DAsync(gen_wp(y), (size_t)y_ld * es, gen_p(x), (size_t)x_ld * es,
                                 (size_t)n * es, (size_t)M, hipMemcpyDeviceToDevice,

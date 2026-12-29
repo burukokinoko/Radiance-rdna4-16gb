@@ -87,6 +87,12 @@ using std::max;
 #ifndef G8_MAX_DECODE_ROWS
 #define G8_MAX_DECODE_ROWS 64
 #endif
+#ifndef G8_PREFILL_SPLIT
+#define G8_PREFILL_SPLIT 0
+#endif
+#ifndef G8_TREE_DECODE
+#define G8_TREE_DECODE 0
+#endif
 
 #ifndef G8_P_NWARPS
 #define G8_P_NWARPS 24
@@ -127,11 +133,12 @@ static int g8_prefill_launch(const R4DArgs* a, hipStream_t s) {
     if (a->q_heads / a->kv_heads != G8_GQA) return -2;
     constexpr int BQ = G8_P_BQ;
     constexpr bool CAN_SPLIT = HEAD_DIM == 256 || HEAD_DIM == 128;
-    /* The rotated int4 cache takes the split form even at one segment, so its merge un-rotates the
-     * rows: the plain form's un-rotation at the store spills ~300 bytes a lane at 240 VGPRs. The
-     * entry passes splits 1 only when the scratch holds a segment of every row (0 otherwise, the
-     * plain form). */
-    constexpr bool ONE_SPLIT = (OPT & O_I4R) != 0;
+    /* At head_dim 256 the rotated caches take the split form even at one segment, so the merge
+     * un-rotates the rows: the plain form's un-rotation at the store spills ~300 bytes a lane at
+     * 240 VGPRs. At head_dim 128 the accumulator is half the size and un-rotates in place without
+     * spilling. The entry passes splits 1 only when the scratch holds a segment of every row (0
+     * otherwise, the plain form). */
+    constexpr bool ONE_SPLIT = (HEAD_DIM == 256) && ((OPT & O_I4R) != 0);
     const bool split_form = CAN_SPLIT && a->scratch && (a->splits > 1 || (ONE_SPLIT && a->splits == 1));
     const int splits = split_form ? a->splits : 1;
     g_prefill_last_splits = splits;
@@ -332,16 +339,18 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
-    else if constexpr (MAX_ROWS > 128) {
-        if      (nw > 8) G8_LAUNCH(16, 0);
-        else if (nw > 4) G8_LAUNCH(8, 0);
-        else             G8_LAUNCH(4, 0);
-    }
+    else if (nw == 4) G8_LAUNCH(4, 0);
     else if constexpr (MAX_ROWS > 64) {
-        /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
-         * stores nothing. */
-        if (nw > 4) G8_LAUNCH(8, 0);
-        else        G8_LAUNCH(4, 0);
+        if      (nw == 5) G8_LAUNCH(5, 0);
+        else if (nw == 6) G8_LAUNCH(6, 0);
+        else if (nw == 7) G8_LAUNCH(7, 0);
+        else if (nw == 8) G8_LAUNCH(8, 0);
+        else if constexpr (MAX_ROWS > 128) {
+            if (nw <= 12) G8_LAUNCH(12, 0);
+            else          G8_LAUNCH(16, 0);
+        } else {
+            G8_LAUNCH(8, 0);
+        }
     }
     else              G8_LAUNCH(4, 0);
 #undef G8_LAUNCH
@@ -721,6 +730,31 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
     if (rc != RAD_OK) return rc;
     return g8_decode_launch<128, 0, O_KVI8>(&r, stream);
 }
+#if G8_TREE_DECODE
+static int g8_tree_operand(const RadArgs* a, R4DArgs* r) {
+    const RadTensor* tp = a->n_t > 8 ? r4d_opt(a, 8) : nullptr;
+    if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(tp) < r4d_q_total(*r)) return R4D_NO(RAD_E_SHAPE);
+    if (r->causal != 1 || r->causal_seq) return R4D_NO(RAD_E_UNSUPPORTED);
+    r->spec_parent = (const int*)tp->data;
+    return RAD_OK;
+}
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h128_gqa, _i8)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 128, 2 * 128 + 4);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r);
+    if (rc != RAD_OK) return rc;
+    return g8_decode_launch<128, 0, O_KVI8 | O_TREE>(&r, stream);
+}
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h128_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 128);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r);
+    if (rc != RAD_OK) return rc;
+    return g8_decode_launch<128, 1, O_TREE>(&r, stream);
+}
+#endif
 #if R4D_ATTN_GQA == 16
 extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _bf16)(const RadArgs* a, RadStream stream) {
     R4DArgs r;
@@ -740,6 +774,54 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _i8)(const RadArgs* a, R
     if (gc != RAD_OK) return gc;
     return g8_decode_launch<128, 0, O_KVI8>(&r, stream, &gq);
 }
+/* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h) at head_dim 128,
+ * gqa 16 (Muse Glimmer full-attention layers): a token's row 128 + 4 = 132 bytes and 192 + 4 = 196. */
+#define G8_H128_ROT_ENTRIES(TAG, ROWB, XOPT)                                                    \
+extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _##TAG##_scratch)(const RadArgs* a) {  \
+    return g8_prefill_h128_scratch(a, ROWB);                                                    \
+}                                                                                               \
+extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _##TAG)(const RadArgs* a, RadStream s) {   \
+    R4DArgs r;                                                                                  \
+    const int rc = fill_paged_row(a, &r, 128, ROWB);                                            \
+    if (rc != RAD_OK) return rc;                                                                \
+    r.i4r_rot = rad_kv_i4r_rot_mask();                                                          \
+    r.splits = r4d_prefill_splits(a, &r, G8_P_BQ, G8_P_TILE);                                   \
+    return g8_prefill_launch<128, G8_P_OPT_128 | (XOPT), 0>(&r, (hipStream_t)s);                \
+}                                                                                               \
+extern "C" int64_t GQ_SYM(r4d_rad_attn_decode_h128_gqa, _##TAG##_scratch)(const RadArgs* a) {   \
+    return g8_decode_scratch(a, 128, ROWB);                                                     \
+}                                                                                               \
+extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _##TAG)(const RadArgs* a,                   \
+                                                            RadStream stream) {                 \
+    R4DArgs r;                                                                                  \
+    const int rc = g8_decode_common(a, &r, 128, ROWB);                                          \
+    if (rc != RAD_OK) return rc;                                                                \
+    r.i4r_rot = rad_kv_i4r_rot_mask();                                                          \
+    return g8_decode_launch<128, 0, (XOPT)>(&r, stream);                                        \
+}                                                                                               \
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h128_gqa, _##TAG)(const RadArgs* a,              \
+                                                                 RadStream stream) {            \
+    R4DArgs r;                                                                                  \
+    int rc = g8_decode_common(a, &r, 128, ROWB);                                                \
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r);                                              \
+    if (rc != RAD_OK) return rc;                                                                \
+    r.i4r_rot = rad_kv_i4r_rot_mask();                                                          \
+    return g8_decode_launch<128, 0, (XOPT) | O_TREE>(&r, stream);                               \
+}                                                                                               \
+extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _##TAG)(const RadArgs* a,               \
+                                                                RadStream stream) {             \
+    R4DArgs r;                                                                                  \
+    const int rc = g8_decode_common(a, &r, 128, ROWB);                                          \
+    if (rc != RAD_OK) return rc;                                                                \
+    r.i4r_rot = rad_kv_i4r_rot_mask();                                                          \
+    R4DGateQuant gq{};                                                                          \
+    const int gc = g8_gate_quant_args(a, r, &gq, true);                                         \
+    if (gc != RAD_OK) return gc;                                                                \
+    return g8_decode_launch<128, 0, (XOPT)>(&r, stream, &gq);                                   \
+}
+G8_H128_ROT_ENTRIES(i4r, 132, O_KVI4R)
+G8_H128_ROT_ENTRIES(i6r, 196, O_KVI6R)
+#undef G8_H128_ROT_ENTRIES
 #endif
 #endif
 

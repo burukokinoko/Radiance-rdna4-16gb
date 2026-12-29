@@ -81,6 +81,20 @@ __device__ __forceinline__ uint32_t pack4(uint32_t p01, uint32_t p23) {
     return __builtin_amdgcn_perm(p23, p01, 0x05040100u);
 }
 
+/* Four masked MAD hashes (each byte in [0..63]) -> four packed byte sums in one dword:
+ *   UNS=true:  byte e = bytesum(h[e]) in [0..252]
+ *   UNS=false: byte e = (int8_t)(bytesum(h[e]) - 126) in [-126..126]
+ * On gfx1201, integer v_dot4_i32_iu8 is full-rate (7 ops for 4 weights vs 10 ops for SWAR). */
+template <bool UNS = false>
+__device__ __forceinline__ uint32_t mad_pack4(uint32_t h0, uint32_t h1, uint32_t h2, uint32_t h3) {
+    constexpr int bias = UNS ? 0 : -126;
+    const uint32_t t0 = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h0, false, 0x01010101, bias, false);
+    const uint32_t t1 = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h1, false, 0x01010101, bias, false);
+    const uint32_t t2 = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h2, false, 0x01010101, bias, false);
+    const uint32_t t3 = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h3, false, 0x01010101, bias, false);
+    return pack4(pack2(t0, t1), pack2(t2, t3));
+}
+
 /* Global address space pointers (address_space(1)) so wave-uniform SGPR pointers reconstructed via
  * readfirstlane emit global_load (with SADDR SGPR base and separate loadcnt/dscnt) instead of
  * flat_load on gfx12. */
@@ -270,73 +284,209 @@ struct Dec {
         }
     }
 
-    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
-        Raw r;
-        constexpr size_t ub = 4u * LANE_BITS;
-        const uint8_t* unit = c.W + ((size_t)rt * c.nkb + kb) * ub;
-        if constexpr (ALIGNED) {
-            load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+    __device__ static void load_ab(const Ctx& c, uint32_t& mA, uint32_t& mB) {
+        if constexpr (MAD) {
+            constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+            const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+            mA = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
+            mB = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
         } else {
-            const uint32_t off = lane * (LANE_BITS / 8u);   /* LANE_BITS is whole bytes */
+            mA = 0u;
+            mB = 0u;
+        }
+    }
+    __device__ static void mad_ab(const Ctx& c, uint32_t& A, uint32_t& Bc) {
+        load_ab(c, A, Bc);
+    }
+
+    static constexpr size_t UNIT_BYTES = 4u * LANE_BITS;
+
+    /* Precomputed per-tile, per-lane pointers so the K loop advances by a constant stride
+     * (kb * UNIT_BYTES) without recomputing rp or 64-bit rt*nkb*UNIT_BYTES every iteration. */
+    struct Stream {
+        const uint8_t* w;
+        const uint8_t* up;
+        uint32_t sh;
+    };
+
+    __device__ static Stream make_stream(const Ctx& c, uint32_t rt, uint32_t lane,
+                                         uint32_t kb0 = 0u) {
+        Stream st{};
+        const uint8_t* base = c.W + ((size_t)rt * c.nkb + kb0) * UNIT_BYTES;
+        if constexpr (ALIGNED) {
+            st.w = base + (size_t)lane * (LANE_BITS / 8u);
+            st.sh = 0u;
+        } else {
+            const uint32_t off = lane * (LANE_BITS / 8u);
+            st.w = base + (off & ~3u);
+            st.sh = (off & 3u) * 8u;
+        }
+        if constexpr (TR) {
+            const uint32_t rp = (rt & (c.run_tiles - 1u)) == 0u ? rt + c.run_tiles - 1u : rt - 1u;
+            st.up = c.W + ((size_t)rp * c.nkb + kb0) * UNIT_BYTES + (size_t)lane * (LANE_BITS / 8u);
+        } else {
+            st.up = nullptr;
+        }
+        return st;
+    }
+
+    __device__ static Raw fetch_ptr(const Stream& st, ptrdiff_t byte_off, bool live) {
+        Raw r;
+        const uint8_t* wp = st.w + byte_off;
+        if constexpr (ALIGNED) {
+            if constexpr (TR && B == 3u) {
+                /* 24 bytes/lane is 8-byte aligned (not 16-byte on odd lanes): 3x global_load_b64
+                 * avoids unaligned b128 splits across 128B cache lines. */
+                if (live) {
+                    const r4d_iqr_u2v v0 = *(r4d_iqr_gu2)(wp + 0);
+                    const r4d_iqr_u2v v1 = *(r4d_iqr_gu2)(wp + 8);
+                    const r4d_iqr_u2v v2 = *(r4d_iqr_gu2)(wp + 16);
+                    r.d[0] = v0.x; r.d[1] = v0.y;
+                    r.d[2] = v1.x; r.d[3] = v1.y;
+                    r.d[4] = v2.x; r.d[5] = v2.y;
+                } else {
+#pragma unroll
+                    for (uint32_t i = 0; i < ND; ++i) r.d[i] = 0u;
+                }
+            } else {
+                load_dw<ND>(r.d, wp, live);
+            }
+        } else {
             uint32_t w[ND];
-            load_dw<ND>(w, unit + (off & ~3u), live);
-            const uint32_t sh = (off & 3u) * 8u;
+            load_dw<ND>(w, wp, live);
 #pragma unroll
             for (uint32_t i = 0; i < ND; ++i)
-                r.d[i] = __builtin_amdgcn_alignbit(i + 1u < ND ? w[i + 1u] : 0u, w[i], sh);
+                r.d[i] = __builtin_amdgcn_alignbit(i + 1u < ND ? w[i + 1u] : 0u, w[i], st.sh);
         }
         if constexpr (TR) {
             static_assert(!TR || (pbit(1) + F::L - B <= 32u && pbit(2) + F::L - B <= 32u &&
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
-            const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
-            const r4d_iqr_gu32 up = (r4d_iqr_gu32)(c.W + ((size_t)rp * c.nkb + kb) * ub +
-                                                   (size_t)lane * (LANE_BITS / 8u));
+            const r4d_iqr_gu32 up = (r4d_iqr_gu32)(st.up + byte_off);
+            if constexpr (B == 2u) {
+                if (live) {
+                    const r4d_iqr_u4v v = *(r4d_iqr_gu4)(st.up + byte_off);
+                    r.p[0] = v.x; r.p[1] = v.y; r.p[2] = v.z; r.p[3] = v.w;
+                } else {
+                    r.p[0] = 0u; r.p[1] = 0u; r.p[2] = 0u; r.p[3] = 0u;
+                }
+            } else if constexpr (B == 3u) {
+                /* up+0 is 8-byte aligned (b64); up+3/+4 are 4-byte aligned (two b32 avoid
+                 * unaligned b64 cache-line splits). */
+                if (live) {
+                    const r4d_iqr_u2v v0 = *(r4d_iqr_gu2)(st.up + byte_off);
+                    r.p[0] = v0.x; r.p[1] = v0.y;
+                    r.p[2] = up[3]; r.p[3] = up[4];
+                } else {
+                    r.p[0] = 0u; r.p[1] = 0u; r.p[2] = 0u; r.p[3] = 0u;
+                }
+            } else {
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+            }
         } else {
             r.p[0] = 0u;
         }
         return r;
     }
 
-    __device__ static void mad_ab(const Ctx& c, uint32_t& A, uint32_t& Bc) {
-        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-        A  = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
-        Bc = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
+    __device__ static Raw fetch_s(const Stream& st, uint32_t kb, bool live) {
+        return fetch_ptr(st, (ptrdiff_t)((size_t)kb * UNIT_BYTES), live);
     }
+
+    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
+        return fetch_ptr(make_stream(c, rt, lane, kb), 0, live);
+    }
+
     template <bool UNS = false>
-    __device__ static void rows_mad(const Raw& r, uint32_t A, uint32_t Bc, uint32_t (&w)[16]) {
+    __device__ static void rows_mad(const Raw& r, uint32_t mA, uint32_t mB, uint32_t (&w)[16]) {
         static_assert(TR && MAD && F::LRB == 0, "rows_mad: computed trellis under one scale a row");
         uint32_t cw[4][NW], mw[4][NW];
         columns(r, cw);
         mids(cw, mw);
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) {
-            uint32_t v[4];
-#pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) {
-                const uint32_t h = (__umul24(state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
-                v[e] = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h, false, 0x01010101,
-                                                         UNS ? 0 : -126, false);
-            }
-            w[15u - q] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
+            const uint32_t h0 = (__umul24(state(cw, mw, q, 0), mA) + mB) & 0x3F3F3F3Fu;
+            const uint32_t h1 = (__umul24(state(cw, mw, q, 1), mA) + mB) & 0x3F3F3F3Fu;
+            const uint32_t h2 = (__umul24(state(cw, mw, q, 2), mA) + mB) & 0x3F3F3F3Fu;
+            const uint32_t h3 = (__umul24(state(cw, mw, q, 3), mA) + mB) & 0x3F3F3F3Fu;
+            w[15u - q] = mad_pack4<UNS>(h0, h1, h2, h3);
         }
+    }
+
+    /* Stream a MAD (LRB == 0) unit directly into this wave's LDS transpose tile `tr` and read
+     * back its two 64-K supertiles in fragment order, avoiding st[64], t[64], and w[16]. */
+    __device__ static void rows_mad_frag(const Raw& r, uint32_t mA, uint32_t mB, uint8_t* tr,
+                                         uint32_t lane, Stage8 (&s)[2]) {
+        static_assert(MAD && F::LRB == 0, "rows_mad_frag: computed trellis, one scale a row");
+        uint32_t cw[4][NW], mw[4][NW];
+        columns(r, cw);
+        mids(cw, mw);
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) {
+            const uint32_t h0 = (__umul24(state(cw, mw, q, 0), mA) + mB) & 0x3F3F3F3Fu;
+            const uint32_t h1 = (__umul24(state(cw, mw, q, 1), mA) + mB) & 0x3F3F3F3Fu;
+            const uint32_t h2 = (__umul24(state(cw, mw, q, 2), mA) + mB) & 0x3F3F3F3Fu;
+            const uint32_t h3 = (__umul24(state(cw, mw, q, 3), mA) + mB) & 0x3F3F3F3Fu;
+            *(uint32_t*)(tr + (15u - q) * kTrPitch + 4u * lane) = mad_pack4<false>(h0, h1, h2, h3);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+        const uint8_t* row = tr + (lane & 15u) * kTrPitch + (lane >> 4) * 8u;
+#pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            uint32_t o[8];
+#pragma unroll
+            for (uint32_t t = 0; t < 4; ++t) {
+                const uint2 g = *(const uint2*)(row + h * 64u + t * 16u);
+                o[2 * t] = g.x;
+                o[2 * t + 1] = g.y;
+            }
+            s[h].v = make_uint4(o[0], o[1], o[2], o[3]);
+            s[h].w = make_uint4(o[4], o[5], o[6], o[7]);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
     }
 
     /* The lane's four values of each of the tile's 16 rows, packed. `ratio` is row (lane & 15)'s
      * tcq_rb ratio for this block (rb_ratio). UNS (a computed trellis off the tcq_rb grid): each
      * value as its unsigned byte sum, the value plus 126, which the caller corrects in its sums. */
     template <bool UNS = false>
-    __device__ static void rows(const Raw& r, const Ctx& c, float ratio, uint32_t (&w)[16]) {
+    __device__ static void rows_ab(const Raw& r, const Ctx& c, uint32_t mA, uint32_t mB,
+                                   float ratio, uint32_t (&w)[16]) {
         static_assert(!UNS || (MAD && F::LRB == 0), "unsigned values: a computed trellis, one scale a row");
         if constexpr (TR && MAD && F::LRB == 0) {
-            (void)ratio;
-            uint32_t A, Bc;
-            mad_ab(c, A, Bc);
-            rows_mad<UNS>(r, A, Bc, w);
+            /* MAD has no LDS table latency to hide: process one row at a time via mad_pack4. */
+            (void)c; (void)ratio;
+            rows_mad<UNS>(r, mA, mB, w);
+        } else if constexpr (TR && MAD) {
+            /* MAD with tcq_rb (LRB != 0): row-by-row without st[64]/t[64]. */
+            (void)c;
+            uint32_t cw[4][NW], mw[4][NW];
+            columns(r, cw);
+            mids(cw, mw);
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) {
+                const uint32_t h0 = (__umul24(state(cw, mw, q, 0), mA) + mB) & 0x3F3F3F3Fu;
+                const uint32_t h1 = (__umul24(state(cw, mw, q, 1), mA) + mB) & 0x3F3F3F3Fu;
+                const uint32_t h2 = (__umul24(state(cw, mw, q, 2), mA) + mB) & 0x3F3F3F3Fu;
+                const uint32_t h3 = (__umul24(state(cw, mw, q, 3), mA) + mB) & 0x3F3F3F3Fu;
+                const uint32_t pk = mad_pack4<false>(h0, h1, h2, h3);
+                const float rq = __builtin_bit_cast(
+                    float, __builtin_amdgcn_readlane(__float_as_int(ratio), 15 - q));
+                uint32_t v[4];
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const int32_t tv = (int32_t)(int8_t)(pk >> (8u * e));
+                    v[e] = __float_as_uint(__builtin_fmaf((float)tv, rq, 12582912.0f));
+                }
+                w[15u - q] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
+            }
         } else if constexpr (TR) {
+            (void)mA; (void)mB;
             /* All 64 states, then all 64 lookups, then the values: the LDS reads go out together
              * instead of each waiting on the last's use. */
             uint32_t st[64], cw[4][NW], mw[4][NW];
@@ -348,45 +498,22 @@ struct Dec {
                 for (uint32_t e = 0; e < 4; ++e) st[q * 4 + e] = state(cw, mw, q, e);
             [[maybe_unused]] int32_t t[HALF ? 1 : 64];
             [[maybe_unused]] _Float16 th[HALF ? 64 : 1];
-            if constexpr (MAD) {
-                /* bytesum((st * A + B) & 0x3F3F3F3F) - 126: st < 2^16 and A < 2^24, so the
-                 * 24-bit multiply is the full product mod 2^32 */
-                constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-                const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-                const uint32_t A = ab[0], Bc = ab[1];
 #pragma unroll
-                for (uint32_t i = 0; i < 64; ++i) {
-                    /* the byte sum less the code's bias, in the dot's own accumulator */
-                    const uint32_t h = (__umul24(st[i], A) + Bc) & 0x3F3F3F3Fu;
-                    t[i] = __builtin_amdgcn_sudot4(false, (int)h, false, 0x01010101, UNS ? 0 : -126, false);
-                }
-            } else {
-#pragma unroll
-                for (uint32_t i = 0; i < 64; ++i) {
-                    if constexpr (HALF) th[i] = ((const _Float16*)c.tab)[st[i]];
-                    else t[i] = c.tab[st[i]];
-                }
+            for (uint32_t i = 0; i < 64; ++i) {
+                if constexpr (HALF) th[i] = ((const _Float16*)c.tab)[st[i]];
+                else t[i] = c.tab[st[i]];
             }
 #pragma unroll
             for (uint32_t q = 0; q < 16; ++q) {
                 uint32_t v[4];
                 if constexpr (F::LRB != 0) {
-                    /* rint(t * rq) as the low byte of t * rq + 1.5 * 2^23: the add rounds the f32
-                     * product to an integer, nearest even as rintf does, and |t * rq| <= 127
-                     * leaves it in the mantissa's low bits, two's complement in its low byte. */
                     const float rq = __builtin_bit_cast(
                         float, __builtin_amdgcn_readlane(__float_as_int(ratio), 15 - q));
 #pragma unroll
                     for (uint32_t e = 0; e < 4; ++e) {
-                        /* the f16 value times rq, rounded once: the f32 product of the int8; a
-                         * computed code rounds the exact product, one fma */
-                        if constexpr (MAD) {
-                            v[e] = __float_as_uint(__builtin_fmaf((float)t[q * 4 + e], rq, 12582912.0f));
-                        } else {
-                            const float pr = HALF ? __builtin_fmaf((float)th[q * 4 + e], rq, 0.0f)
-                                                  : __fmul_rn((float)t[HALF ? 0 : q * 4 + e], rq);
-                            v[e] = __float_as_uint(__fadd_rn(pr, 12582912.0f));
-                        }
+                        const float pr = HALF ? __builtin_fmaf((float)th[q * 4 + e], rq, 0.0f)
+                                              : __fmul_rn((float)t[HALF ? 0 : q * 4 + e], rq);
+                        v[e] = __float_as_uint(__fadd_rn(pr, 12582912.0f));
                     }
                 } else {
 #pragma unroll
@@ -395,6 +522,7 @@ struct Dec {
                 w[15u - q] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
             }
         } else if constexpr (GRID) {
+            (void)mA; (void)mB; (void)ratio;
             constexpr uint32_t V = 1u << F::LV, PER = 4u / V;
 #pragma unroll
             for (uint32_t q = 0; q < 16; ++q) {
@@ -407,7 +535,7 @@ struct Dec {
                 }
             }
         } else {
-            (void)ratio;
+            (void)mA; (void)mB; (void)ratio;
 #pragma unroll
             for (uint32_t q = 0; q < 16; ++q) {
                 uint32_t v[4];
@@ -423,21 +551,31 @@ struct Dec {
         }
     }
 
+    template <bool UNS = false>
+    __device__ static void rows(const Raw& r, const Ctx& c, float ratio, uint32_t (&w)[16]) {
+        uint32_t mA, mB;
+        load_ab(c, mA, mB);
+        rows_ab<UNS>(r, c, mA, mB, ratio, w);
+    }
+
     /* A computed trellis's masked hashes, one a value: h[q][e] for the lane's column e of row q,
      * whose four bytes sum to the value plus 126. A dot of h with an activation byte repeated in
      * each byte is the value plus 126 times the activation, the sum and the product in one. */
-    __device__ static void hashes(const Raw& r, const Ctx& c, uint32_t (&h)[16][4]) {
+    __device__ static void hashes_ab(const Raw& r, uint32_t mA, uint32_t mB, uint32_t (&h)[16][4]) {
         static_assert(MAD, "hashes: a computed trellis");
-        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-        const uint32_t A = ab[0], Bc = ab[1];
         uint32_t cw[4][NW], mw[4][NW];
         columns(r, cw);
         mids(cw, mw);
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q)
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) h[15u - q][e] = (__umul24(state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+            for (uint32_t e = 0; e < 4; ++e) h[15u - q][e] = (__umul24(state(cw, mw, q, e), mA) + mB) & 0x3F3F3F3Fu;
+    }
+
+    __device__ static void hashes(const Raw& r, const Ctx& c, uint32_t (&h)[16][4]) {
+        uint32_t mA, mB;
+        load_ab(c, mA, mB);
+        hashes_ab(r, mA, mB, h);
     }
 
     /* Zero: the zero of row (rt*16 + q) for block kb is subtracted bytewise after `rows`. */

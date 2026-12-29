@@ -1,0 +1,54 @@
+# museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe -- Muse Glimmer 1.5 30B calibrated IQ4R-S-V4 trunk
+# with a 5-bit table-coded IQR lm_head, int8 vision tower, and DFlash2 drafter.
+#
+# Full 4-site CalibFull Hessians (attention input, o_proj input, pre-FFN input, down_proj input)
+# across all 52 layers (80k-token corpus, converted to logical RADGRAM2 stems `gram.r0.blk.<L>.*`).
+#
+#   CALIB=/path/to/calib_grams rad-convert <Muse-Glimmer-1.5-30B> \
+#       --draft-model <Muse-Glimmer-1.5-30B-assistant> \
+#       --recipe data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe \
+#       --set quantization_config.quant_method=compressed-tensors \
+#       --tokenizer <Muse-Glimmer-1.5-30B>/tokenizer.json \
+#       --chat-template deploy/chat-templates/muse-glimmer-1.5-chat-template.jinja \
+#       --max-ctx 262144 --gpus 0 -o muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad
+#
+# If an existing `muse-glimmer-1.5-30b-w4a8-df2.rad` is available, pass `--reuse <w4a8>.rad` to copy
+# `dflash.*`, `token_embd.weight`, and unchanged norms verbatim (the DFlash2 rules below are
+# identical). On limited SSD space, split calibration and conversion across layer bands with
+# `--defer blk.<hi>.*` followed by `--reuse <out>.rad --in-place`.
+#
+# Measured on one R9700 (210 W cap, tp 1):
+#   - Container: 16.17 GiB (13.62 GiB static VRAM weights + 2.50 GiB RAM embedding), 7.50 GiB less
+#     VRAM than W4A8 + BF16 vision, leaving 11.50 GiB free even with a full 524K i8 KV cache.
+#   - Quality vs true BF16 30B (3,923 out-of-sample positions, bf16 KV): mean KL 0.02220 (3.67x
+#     lower than W4A8's 0.08150), median KL 0.00633 (5.02x lower), top-1 94.60% (+4.36 pt),
+#     PPL 5.9780 vs BF16 5.9534 (ratio 1.0041 vs W4A8's 1.0427). i8 KV: mean KL 0.02436.
+#   - Speed (i8 KV): non-spec d0 20.85 ms/step (49.03 tok/s, +24.2% vs W4A8's 25.91 ms); DFlash2
+#     fixed-15 short T=0 98.14 tok/s (34.15 ms/r), T=1.0 97.81 tok/s, 32K 122-127 tok/s, 128K
+#     cached follow-up 166.8 tok/s. Full smoke (math, 4.7K prefix reuse, tool calls, video) passes.
+
+blk.*.attn_q.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.attn_gate.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.attn_k.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128  block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.attn_v.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128  block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.attn_output.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB
+blk.*.ffn_gate_up.weight  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=512  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ffn_down.weight     gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 calib=$CALIB tcq_order=1
+output.weight             rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 rule=search
+
+dflash.draft_head.weight          rtn  codes=u2 zero=u8 group=128 scale=f16
+dflash.fc.weight                  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_q.weight        gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_k.weight        gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_v.weight        gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_output.weight   gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.ffn_gate_up.weight   gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.ffn_down.weight      gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+
+v.blk.*.qkv.weight       rtn codes=i8 group=128 scale=bf16
+v.blk.*.proj.weight      rtn codes=i8 group=128 scale=bf16
+v.blk.*.fc1.weight       rtn codes=i8 group=128 scale=bf16
+v.blk.*.fc2.weight       rtn codes=i8 group=128 scale=bf16
+v.mlp.fc1.weight         rtn codes=i8 group=128 scale=bf16
+v.mlp.fc2.weight         rtn codes=i8 group=128 scale=bf16
+v.proj.weight            rtn codes=i8 group=128 scale=bf16

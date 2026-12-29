@@ -25,6 +25,7 @@ using std::max;
 #include "r4d_attn_prefill_h256_gqa6.hip"
 #include "r4d_attn_decode_h256_gqa6.hip"
 #include "r4d_attn_prefill_split.h"
+#include "rad_kv_i4r.h"   /* rad_kv_i4r_rot_mask */
 
 #define CHK() do { hipError_t e_ = hipGetLastError(); if (e_ != hipSuccess) return -100 - (int)e_; } while (0)
 
@@ -291,6 +292,7 @@ static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
     if (which == 5) return (int64_t)r4d_attn_decode_h128_gqa4w_scratch_bytes(r);
     if (which == 6) return (int64_t)r4d_attn_decode_h128_gqa3_scratch_bytes(r);
+    if (which == 7) return (int64_t)r4d_attn_decode_h128_gqa16w_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -414,6 +416,29 @@ DEF_SCR(r4d_rad_attn_decode_h128_gqa8w_i8_scratch, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_i8, r4d_attn_decode_h128_gqa8w_i8kv, false, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_attn_decode_h128_gqa8w_bf16kv, false, 128, 4)
 
+/* Muse Glimmer's sliding window (head_dim 128, gqa 16, window 2048) decode; its prefill entry
+ * points are in r4d_attn_paged_h128_gqa16w.hip. */
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_scratch, 128, 7)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_i8_scratch, 128, 7, 260)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_i4r_scratch, 128, 7, 132)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_i6r_scratch, 128, 7, 196)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa16w_i8, r4d_attn_decode_h128_gqa16w_i8kv, false, 128, 7, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa16w_bf16, r4d_attn_decode_h128_gqa16w_bf16kv, false, 128, 7)
+extern "C" int r4d_rad_attn_decode_h128_gqa16w_i4r(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 7, 132);
+    if (rc != RAD_OK) return rc;
+    r.i4r_rot = rad_kv_i4r_rot_mask();
+    return r4d_attn_decode_h128_gqa16w_i4rkv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa16w_i6r(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 7, 196);
+    if (rc != RAD_OK) return rc;
+    r.i4r_rot = rad_kv_i4r_rot_mask();
+    return r4d_attn_decode_h128_gqa16w_i6rkv(&r, (hipStream_t)s);
+}
+
 /* Laguna S 2.1's sliding-window layers and DFlash drafter (head_dim 128, gqa 9, window 512).
  * Its scratch is the windowed geometry's law; `which` 4 reads the ratio from the call's args. */
 DEF_SCR(r4d_rad_attn_decode_h128_gqa9w_scratch, 128, 4)
@@ -489,7 +514,25 @@ static int tree_operand(const RadArgs* a, R4DArgs* r) {
     }
 DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_tree_i8kv, 256, 2, 516, 1, true)
 DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_tree_bf16kv, 256, 2, 0, 1, true)
+DEF_TREE_DEC(r4d_rad_attn_tree_decode_h128_gqa16w_i8, r4d_attn_decode_h128_gqa16w_tree_i8kv, 128, 7, 260)
+DEF_TREE_DEC(r4d_rad_attn_tree_decode_h128_gqa16w_bf16, r4d_attn_decode_h128_gqa16w_tree_bf16kv, 128, 7)
 #undef DEF_TREE_DEC
+extern "C" int r4d_rad_attn_tree_decode_h128_gqa16w_i4r(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 7, 132);
+    if (rc == RAD_OK) rc = tree_operand(a, &r);
+    if (rc != RAD_OK) return rc;
+    r.i4r_rot = rad_kv_i4r_rot_mask();
+    return r4d_attn_decode_h128_gqa16w_tree_i4rkv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_tree_decode_h128_gqa16w_i6r(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 7, 196);
+    if (rc == RAD_OK) rc = tree_operand(a, &r);
+    if (rc != RAD_OK) return rc;
+    r.i4r_rot = rad_kv_i4r_rot_mask();
+    return r4d_attn_decode_h128_gqa16w_tree_i6rkv(&r, (hipStream_t)s);
+}
 
 /* attn_paged_tree at this unit's own geometry (h256, gqa 6, dense q). */
 template <int KVP, int XOPT>

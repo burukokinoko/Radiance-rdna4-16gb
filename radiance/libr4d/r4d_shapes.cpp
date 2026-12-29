@@ -653,6 +653,25 @@ extern "C" int r4d_shape_hc_cast_tgate_add(const RadParam* p, int n_p, int opera
     };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                    RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (M <= 0 || n <= 0 || (g != R4D_I8_GROUP && g != R4D_I8_GROUP_WIDE) || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, n),
+        opd((uint32_t)RAD_F32, n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, n / g),
+        opd(D, M, n),
+    };
+    R4D_PICK(l);
+}
 extern "C" int r4d_shape_moe_gemm_i8_gated(const RadParam* p, int n_p, int operand,
                                            RadOpdDesc* out) {
     const int64_t M  = pi(p, n_p, "M");

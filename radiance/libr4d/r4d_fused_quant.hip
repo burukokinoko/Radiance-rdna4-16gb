@@ -814,6 +814,164 @@ __global__ __launch_bounds__(THR) void r4dchain_rmsnorm_quant(R4D_RQ_PARAMS) {
 #undef R4D_RQ_ARGS
 #undef R4D_RQ_PARAMS
 
+// -------------------------------------------------- rmsnorm(post) + add + rmsnorm -> had_quant_i8g
+// Sandwich-norm residual junction feeding a rotated int8 linear (Muse Glimmer, Gemma):
+//   pv = bf16(rmsnorm(x; w_post, post_eps, wadd))
+//   residual = bf16(residual + pv)
+//   y  = bf16(rmsnorm(residual; w, eps, wadd))
+//   (q, s) = had_quant_act_i8g(y; group)   [group 128 (SUB=1) or IQ8R 256 (SUB=2)]
+// Runs at r4d_act_threads (1024/512/256, 1024 when chained) so global loads and norm_quant_row
+// saturate 32 waves per row while both sums of squares fold in kR4dSumLanes (256) order to stay
+// bit-identical to rmsnorm(post) + add + rmsnorm_had_quant_i8g. For n <= 8192 at THR=1024/512,
+// all three row inputs (x, residual, w_post) are prefetched together into registers and ybuf in
+// LDS serves both lanes_sumsq reductions and norm_quant_row without re-reading global memory.
+#define R4D_RPQ_PARAMS const uint16_t* __restrict__ x, uint16_t* __restrict__ res,                \
+    const void* __restrict__ w, const void* __restrict__ wp, uint16_t* __restrict__ y,            \
+    uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n, uint32_t nkb, float eps,          \
+    float post_eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld,       \
+    uint32_t s_ld
+#define R4D_RPQ_ARGS x, res, w, wp, y, q, s, n, nkb, eps, post_eps, wadd, x_ld, r_ld, y_ld, q_ld, s_ld
+
+template <bool WF32, uint32_t THR, uint32_t EPT, uint32_t SUB>
+__device__ __forceinline__ void rmsnorm_post_had_reg_body(R4D_RPQ_PARAMS) {
+    extern __shared__ uint16_t ybuf[];
+    __shared__ float lds1[THR / kWave], lds2[THR / kWave];
+    const uint32_t row = blockIdx.x, tid = threadIdx.x;
+    const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
+    uint16_t* __restrict__ rr = res + (size_t)row * r_ld;
+
+    uint16_t xv[EPT], rv[EPT];
+    float gp[EPT];
+#pragma unroll
+    for (uint32_t e = 0; e < EPT; ++e) {
+        const uint32_t i = tid + e * THR;
+        xv[e] = 0u; rv[e] = 0u; gp[e] = 0.0f;
+        if (i < n) {
+            xv[e] = xr[i];
+            rv[e] = rr[i];
+            gp[e] = (WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i])) + wadd;
+        }
+    }
+#pragma unroll
+    for (uint32_t e = 0; e < EPT; ++e) {
+        const uint32_t i = tid + e * THR;
+        if (i < n) ybuf[i] = xv[e];
+    }
+    __syncthreads();
+    const float ss1 = lanes_sumsq(ybuf, n);
+    const float s1 = rsqrtf(block_sum<THR / kWave>(ss1, lds1) / (float)n + post_eps);
+
+#pragma unroll
+    for (uint32_t e = 0; e < EPT; ++e) {
+        const uint32_t i = tid + e * THR;
+        if (i < n) {
+            const uint16_t pv = f2bf(bf2f(xv[e]) * s1 * gp[e]);
+            const uint16_t h = f2bf(bf2f(rv[e]) + bf2f(pv));
+            rr[i] = h;
+            ybuf[i] = h;
+        }
+    }
+    __syncthreads();
+    const float ss2 = lanes_sumsq(ybuf, n);
+    const float s2 = rsqrtf(block_sum<THR / kWave>(ss2, lds2) / (float)n + eps);
+
+    norm_quant_row<WF32, THR, true, SUB>(ybuf, w, y ? y + (size_t)row * y_ld : nullptr,
+                                         q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb, s2,
+                                         wadd);
+}
+
+template <bool WF32, uint32_t THR, uint32_t SUB>
+__device__ __forceinline__ void rmsnorm_post_had_gen_body(R4D_RPQ_PARAMS) {
+    __shared__ float lds1[THR / kWave], lds2[THR / kWave];
+    const uint32_t row = blockIdx.x, tid = threadIdx.x;
+    const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
+    uint16_t* __restrict__ rr = res + (size_t)row * r_ld;
+
+    float ss1 = 0.0f;
+    if constexpr (THR == kR4dSumLanes) {
+        for (uint32_t i = tid; i < n; i += THR) {
+            const float f = bf2f(xr[i]);
+            ss1 += f * f;
+        }
+    } else {
+        ss1 = lanes_sumsq(xr, n);
+    }
+    const float s1 = rsqrtf(block_sum<THR / kWave>(ss1, lds1) / (float)n + post_eps);
+
+    constexpr uint32_t kU = 4;
+    float ss2 = 0.0f;
+    for (uint32_t i0 = tid; i0 < n; i0 += kU * THR) {
+        uint16_t xa[kU], ra[kU];
+        float gpa[kU];
+#pragma unroll
+        for (uint32_t u = 0; u < kU; ++u) {
+            const uint32_t i = i0 + u * THR < n ? i0 + u * THR : i0;
+            xa[u] = xr[i];
+            ra[u] = rr[i];
+            gpa[u] = (WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i])) + wadd;
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < kU; ++u) {
+            const uint32_t i = i0 + u * THR;
+            if (i < n) {
+                const uint16_t pv = f2bf(bf2f(xa[u]) * s1 * gpa[u]);
+                const uint16_t h = f2bf(bf2f(ra[u]) + bf2f(pv));
+                rr[i] = h;
+                if constexpr (THR == kR4dSumLanes) {
+                    const float f = bf2f(h);
+                    ss2 += f * f;
+                }
+            }
+        }
+    }
+    if constexpr (THR != kR4dSumLanes) {
+        __syncthreads();
+        ss2 = lanes_sumsq(rr, n);
+    }
+    const float s2 = rsqrtf(block_sum<THR / kWave>(ss2, lds2) / (float)n + eps);
+
+    norm_quant_row<WF32, THR, true, SUB>(rr, w, y ? y + (size_t)row * y_ld : nullptr,
+                                         q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb, s2,
+                                         wadd);
+}
+
+template <bool WF32, uint32_t THR, uint32_t EPT, uint32_t SUB, class CH = R4dUnchained>
+__global__ __launch_bounds__(THR) void rmsnorm_post_had_reg_kernel(R4D_RPQ_PARAMS) {
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    rmsnorm_post_had_reg_body<WF32, THR, EPT, SUB>(R4D_RPQ_ARGS);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+template <bool WF32, uint32_t THR, uint32_t SUB, class CH = R4dUnchained>
+__global__ __launch_bounds__(THR) void rmsnorm_post_had_gen_kernel(R4D_RPQ_PARAMS) {
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    rmsnorm_post_had_gen_body<WF32, THR, SUB>(R4D_RPQ_ARGS);
+    if constexpr (CH::on) r4d_chain_done();
+}
+#undef R4D_RPQ_ARGS
+#undef R4D_RPQ_PARAMS
+
+struct RmsNormQuant3Args {
+    const uint16_t* x[3];
+    const void*     w[3];
+    uint16_t*       y[3];
+    uint8_t*        q[3];
+    float*          s[3];
+    uint32_t        x_ld[3], y_ld[3], q_ld[3], s_ld[3];
+    uint32_t        n, nkb;
+    float           eps;
+};
+
+template <bool WF32, uint32_t THR, class CH>
+__global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_3_kernel(RmsNormQuant3Args A) {
+    if (CH::on) r4d_chain_wait();
+    const uint32_t j = blockIdx.y;
+    rmsnorm_quant_fp8_body<WF32, false, THR, true, 1u>(
+        A.x[j], nullptr, A.w[j], A.y[j], A.q[j], A.s[j],
+        gridDim.x, A.n, A.nkb, A.eps, 0.0f, A.x_ld[j], 0u, A.y_ld[j], A.q_ld[j], A.s_ld[j]);
+    if (CH::on) r4d_chain_done();
+}
+
 // ---------------------------------------------------------------------------- gate -> quant
 // silu(gate) * up or sigmoid(gate) * up, then the same quantiser. No row reduction, so no first
 // pass and no barrier: one wave per group.
@@ -5035,7 +5193,8 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
             gx  = (uint32_t)((M + rpb - 1) / rpb);
         }
     }
-    const bool ch = chain && (rot || g32) && M <= (wide ? 64 : 64 * 16);
+    /* local: the unrotated forms chain too (the routed down's quantiser at Qwen4's verify). */
+    const bool ch = chain && M <= (wide ? 64 : 64 * 16);
 #define R4D_GQ_K(K_)                                                                            \
     emit_rc = R4D_EMIT(stream, K_, dim3(gx), dim3(thr),                                         \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
@@ -5054,8 +5213,10 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else if (wide) R4D_GQ_C(a, true, 2u);                                                  \
          else if (rot && i8) R4D_GQ_C(a, true, 1u);                                             \
          else if (rot) R4D_GQ_C(a, false, 1u);                                                  \
-         else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
-         else R4D_GQ_R(a, false, false, 1u); } while (0)
+         else if (i8) { if (ch) R4D_GQ_K((r4dchain_gated_quant<a, false, true, 1u>));           \
+                        else R4D_GQ_R(a, false, true, 1u); }                                     \
+         else { if (ch) R4D_GQ_K((r4dchain_gated_quant<a, false, false, 1u>));                  \
+                else R4D_GQ_R(a, false, false, 1u); } } while (0)
     if (mode == 0)      R4D_GQ(0);
     else if (mode == 1) R4D_GQ(1);
     else                R4D_GQ(3);
@@ -5102,7 +5263,8 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     // A wave a group, capped at r4d_act_threads' width, as gated_quant_fp8 above.
     const int thr = std::min(nkb, r4d_act_threads(M, n) / (int)kWave) * (int)kWave;
     /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. */
-    const bool ch = chain && rot && M <= 64 * 32;
+    /* local: the unrotated forms chain too (Qwen4's gated attention output at verify). */
+    const bool ch = chain && M <= 64 * 32;
 #define R4D_GTQ_K(K_)                                                                           \
     R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr), 0, (const uint16_t*)g,                    \
              (const uint16_t*)x, (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n,             \
@@ -5114,7 +5276,8 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
                          : R4D_GTQ_K((gate_quant_fp8_kernel<a, true, true, 2u>)))               \
             : rot  ? (ch ? R4D_GTQ_K((r4dchain_gate_quant<a, true, true>))                      \
                          : R4D_GTQ_K((gate_quant_fp8_kernel<a, true, true>)))                   \
-                   : R4D_GTQ_K((gate_quant_fp8_kernel<a, I>))
+                   : (ch ? R4D_GTQ_K((r4dchain_gate_quant<a, I>))                             \
+                         : R4D_GTQ_K((gate_quant_fp8_kernel<a, I>)))
 #define R4D_GTQ(a) do { if (i8) R4D_GTQ_I(a, true); else R4D_GTQ_I(a, false); } while (0)
     if (mode == 0) R4D_GTQ(0);
     else if (mode == 1) R4D_GTQ(1);
@@ -6048,6 +6211,144 @@ extern "C" int r4d_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_rmsnorm_quant(a, s, true);
+}
+
+enum { RPQ_X = 0, RPQ_RES = 1, RPQ_W = 2, RPQ_WP = 3, RPQ_Q = 4, RPQ_S = 5, RPQ_Y = 6 };
+
+extern "C" int r4d_rad_rmsnorm_post_had_quant_i8g(const RadArgs* a, RadStream s) {
+    const RadTensor* x  = r4d_opt(a, RPQ_X);
+    const RadTensor* rs = r4d_opt(a, RPQ_RES);
+    const RadTensor* w  = r4d_opt(a, RPQ_W);
+    const RadTensor* wp = r4d_opt(a, RPQ_WP);
+    const RadTensor* q  = r4d_opt(a, RPQ_Q);
+    const RadTensor* sc = r4d_opt(a, RPQ_S);
+    const RadTensor* y  = r4d_opt(a, RPQ_Y);
+    if (!x || !rs || !w || !wp || !q || !sc) return R4D_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || rs->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (y && y->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (wp->dtype != w->dtype) return R4D_NO(RAD_E_DTYPE);
+    if (x->rank != 2 || rs->rank != 2 || q->rank != 2 || sc->rank != 2) return R4D_NO(RAD_E_SHAPE);
+    if (y && y->rank != 2) return R4D_NO(RAD_E_SHAPE);
+    const long long M = x->shape[0], K = x->shape[1];
+    const long long g0 = r4d_quant_act_fp8_group();
+    const long long grp = r4d_geti_or(a, "group", g0);
+    const bool wide = grp == R4D_I8_GROUP_WIDE;
+    if (grp != g0 && !wide) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || K <= 0 || (K % grp) != 0) return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = K / grp;
+    if (r4d_numel(w) != K || r4d_numel(wp) != K) return R4D_NO(RAD_E_SHAPE);
+    if (rs->shape[0] != M || rs->shape[1] != K) return R4D_NO(RAD_E_SHAPE);
+    if (q->shape[0] != M || q->shape[1] != K) return R4D_NO(RAD_E_SHAPE);
+    if (sc->shape[0] != M || sc->shape[1] != nkb) return R4D_NO(RAD_E_SHAPE);
+    if (y && (y->shape[0] != M || y->shape[1] != K)) return R4D_NO(RAD_E_SHAPE);
+    const long long xp = r4d_row_pitch(x), rp = r4d_row_pitch(rs);
+    const long long qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
+    const long long yp = y ? r4d_row_pitch(y) : 0;
+    if (xp < 0 || rp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+
+    const float eps      = (float)r4d_getf(a, "eps", 1e-6);
+    const float post_eps = (float)r4d_getf(a, "post_eps", (double)eps);
+    const float wadd     = (float)r4d_getf(a, "wadd", 0.0);
+    const bool wf32  = w->dtype == RAD_F32;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const int thr = chain ? 1024 : r4d_act_threads((int)M, (int)K);
+    const int ept = thr == 1024 ? (K <= 4096 ? 4 : K <= 6144 ? 6 : K <= 8192 ? 8 : 0)
+                  : thr == 512  ? (K <= 4096 ? 8 : K <= 6144 ? 12 : K <= 8192 ? 16 : 0)
+                  : 0;
+    const size_t lds = ept ? (size_t)K * sizeof(uint16_t) : 0u;
+
+    int rc = RAD_OK;
+#define R4D_RPQ_EMIT(K_, T_, LDS_)                                                               \
+    rc = R4D_EMIT(s, (K_), dim3((uint32_t)M), dim3(T_), (LDS_),                                  \
+                  (const uint16_t*)r4d_addr(x), (uint16_t*)r4d_addr(rs),                         \
+                  (const void*)r4d_addr(w), (const void*)r4d_addr(wp),                           \
+                  y ? (uint16_t*)r4d_addr(y) : nullptr, (uint8_t*)r4d_addr(q),                   \
+                  (float*)r4d_addr(sc), (uint32_t)K, (uint32_t)nkb, eps, post_eps, wadd,         \
+                  (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp)
+#define R4D_RPQ_SUB(WF, SUB, CH)                                                                 \
+    do { if (thr == 1024 && ept == 4)      R4D_RPQ_EMIT((rmsnorm_post_had_reg_kernel<WF, 1024, 4, SUB, CH>), 1024, lds); \
+         else if (thr == 1024 && ept == 6) R4D_RPQ_EMIT((rmsnorm_post_had_reg_kernel<WF, 1024, 6, SUB, CH>), 1024, lds); \
+         else if (thr == 1024 && ept == 8) R4D_RPQ_EMIT((rmsnorm_post_had_reg_kernel<WF, 1024, 8, SUB, CH>), 1024, lds); \
+         else if (thr == 512 && ept == 8)  R4D_RPQ_EMIT((rmsnorm_post_had_reg_kernel<WF, 512, 8, SUB, CH>), 512, lds);   \
+         else if (thr == 512 && ept == 12) R4D_RPQ_EMIT((rmsnorm_post_had_reg_kernel<WF, 512, 12, SUB, CH>), 512, lds);  \
+         else if (thr == 512 && ept == 16) R4D_RPQ_EMIT((rmsnorm_post_had_reg_kernel<WF, 512, 16, SUB, CH>), 512, lds);  \
+         else if (thr == 1024)             R4D_RPQ_EMIT((rmsnorm_post_had_gen_kernel<WF, 1024, SUB, CH>), 1024, 0u);     \
+         else if (thr == 512)              R4D_RPQ_EMIT((rmsnorm_post_had_gen_kernel<WF, 512, SUB, CH>), 512, 0u);       \
+         else                              R4D_RPQ_EMIT((rmsnorm_post_had_gen_kernel<WF, 256, SUB, CH>), 256, 0u); } while (0)
+#define R4D_RPQ_CH(WF, SUB)                                                                      \
+    do { if (chain) R4D_RPQ_SUB(WF, SUB, r4dchain);                                              \
+         else       R4D_RPQ_SUB(WF, SUB, R4dUnchained); } while (0)
+#define R4D_RPQ_WF(WF)                                                                           \
+    do { if (wide) R4D_RPQ_CH(WF, 2u); else R4D_RPQ_CH(WF, 1u); } while (0)
+    if (wf32) R4D_RPQ_WF(true);
+    else      R4D_RPQ_WF(false);
+#undef R4D_RPQ_WF
+#undef R4D_RPQ_CH
+#undef R4D_RPQ_SUB
+#undef R4D_RPQ_EMIT
+    return rc;
+}
+
+extern "C" int r4d_rad_rmsnorm_had_quant_i8g_3(const RadArgs* a, RadStream s) {
+    const long long grp = r4d_geti_or(a, "group", r4d_quant_act_fp8_group());
+    if (grp != (long long)kGroup) return R4D_NO(RAD_E_SHAPE);
+    RmsNormQuant3Args A{};
+    long long M = 0, K = 0;
+    uint32_t w_dt = 0;
+    for (int j = 0; j < 3; ++j) {
+        const RadTensor* x  = r4d_opt(a, 0 + j);
+        const RadTensor* w  = r4d_opt(a, 3 + j);
+        const RadTensor* q  = r4d_opt(a, 6 + j);
+        const RadTensor* sc = r4d_opt(a, 9 + j);
+        const RadTensor* y  = r4d_opt(a, 12 + j);
+        if (!x || !w || !q || !sc) return R4D_NO(RAD_E_INVAL);
+        if (q->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+        if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+        if (x->rank != 2 || q->rank != 2 || sc->rank != 2) return R4D_NO(RAD_E_SHAPE);
+        if (y && y->rank != 2) return R4D_NO(RAD_E_SHAPE);
+        if (j == 0) { M = x->shape[0]; K = x->shape[1]; w_dt = w->dtype; }
+        if (x->shape[0] != M || x->shape[1] != K || w->dtype != w_dt) return R4D_NO(RAD_E_SHAPE);
+        if (K <= 0 || (K % grp) != 0 || r4d_numel(w) != K) return R4D_NO(RAD_E_SHAPE);
+        const long long nkb = K / grp;
+        if (q->shape[0] != M || q->shape[1] != K || sc->shape[0] != M || sc->shape[1] != nkb)
+            return R4D_NO(RAD_E_SHAPE);
+        if (y && (y->shape[0] != M || y->shape[1] != K)) return R4D_NO(RAD_E_SHAPE);
+        const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
+        const long long yp = y ? r4d_row_pitch(y) : 0;
+        if (xp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+        A.x[j]    = (const uint16_t*)r4d_addr(x);
+        A.w[j]    = (const void*)r4d_addr(w);
+        A.q[j]    = (uint8_t*)r4d_addr(q);
+        A.s[j]    = (float*)r4d_addr(sc);
+        A.y[j]    = y ? (uint16_t*)r4d_addr(y) : nullptr;
+        A.x_ld[j] = (uint32_t)xp;
+        A.q_ld[j] = (uint32_t)qp;
+        A.s_ld[j] = (uint32_t)sp;
+        A.y_ld[j] = (uint32_t)yp;
+    }
+    if (M <= 0) return RAD_OK;
+    A.n   = (uint32_t)K;
+    A.nkb = (uint32_t)(K / grp);
+    A.eps = (float)r4d_getf(a, "eps", 1e-6);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool wf32  = (w_dt == RAD_F32);
+    const int thr = chain ? 1024 : r4d_act_threads((int)M, (int)K);
+    int rc;
+#define R4D_RQ3(WF_, T_, CH_) \
+    R4D_EMIT(s, (rmsnorm_had_quant_i8g_3_kernel<WF_, T_, CH_>), dim3((unsigned)M, 3u), dim3(T_), 0, A)
+    if (chain) {
+        rc = wf32 ? R4D_RQ3(true, 1024, r4dchain) : R4D_RQ3(false, 1024, r4dchain);
+    } else if (thr == 1024) {
+        rc = wf32 ? R4D_RQ3(true, 1024, R4dUnchained) : R4D_RQ3(false, 1024, R4dUnchained);
+    } else if (thr == 512) {
+        rc = wf32 ? R4D_RQ3(true, 512, R4dUnchained) : R4D_RQ3(false, 512, R4dUnchained);
+    } else {
+        rc = wf32 ? R4D_RQ3(true, 256, R4dUnchained) : R4D_RQ3(false, 256, R4dUnchained);
+    }
+#undef R4D_RQ3
+    return rc;
 }
 
 /* The gate's activation: `act` by name overrides `mode` (libr4d's integer: 0 silu, 1 sigmoid,

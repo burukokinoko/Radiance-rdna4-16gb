@@ -8,6 +8,7 @@
  * rmsnorm_quant_i8g (row-major codes, one scale per 128 columns).
  */
 #include "gen_common.h"
+#include "gen_chain.h"
 #include <cstdint>
 
 namespace {
@@ -89,20 +90,44 @@ __device__ __forceinline__ void junction_row(
     const float inv = 1.f / scale;
     if (threadIdx.x == 0) *Sr = scale;
 
-    for (uint32_t i = threadIdx.x; i < n; i += THR) {
-        const uint32_t s = i >> 4, j = i & 15;
-        const uint32_t src = (s << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
-        const int t = __float2int_rn(bf2f(ybuf[src]) * inv);
-        qr[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
+    if ((((uintptr_t)qr) & 3u) == 0u) {
+        uint32_t* q4 = (uint32_t*)qr;
+        const uint32_t n4 = n >> 2;
+        for (uint32_t u = threadIdx.x; u < n4; u += THR) {
+            const uint32_t st = u >> 2, sub = u & 3u;
+            const uint32_t base = (st << 4) + ((((sub & 1u) << 1) | (sub >> 1)) << 2);
+            const uint2 yv = *(const uint2*)(ybuf + base);
+            const int t0 = __float2int_rn(bf2f((uint16_t)(yv.x & 0xffffu)) * inv);
+            const int t1 = __float2int_rn(bf2f((uint16_t)(yv.x >> 16)) * inv);
+            const int t2 = __float2int_rn(bf2f((uint16_t)(yv.y & 0xffffu)) * inv);
+            const int t3 = __float2int_rn(bf2f((uint16_t)(yv.y >> 16)) * inv);
+            const uint32_t c0 = (uint8_t)(signed char)(t0 < -128 ? -128 : (t0 > 127 ? 127 : t0));
+            const uint32_t c1 = (uint8_t)(signed char)(t1 < -128 ? -128 : (t1 > 127 ? 127 : t1));
+            const uint32_t c2 = (uint8_t)(signed char)(t2 < -128 ? -128 : (t2 > 127 ? 127 : t2));
+            const uint32_t c3 = (uint8_t)(signed char)(t3 < -128 ? -128 : (t3 > 127 ? 127 : t3));
+            q4[u] = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += THR) {
+            const uint32_t s = i >> 4, j = i & 15;
+            const uint32_t src = (s << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
+            const int t = __float2int_rn(bf2f(ybuf[src]) * inv);
+            qr[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
+        }
     }
 }
 
-template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, bool GRP = false>
+template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, bool GRP = false,
+          class CH = GenUnchained>
 __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    uint32_t n, float eps, float post_eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    if constexpr (CH::on) {
+        if constexpr (SCL) gen_chain_wait();
+        else gen_chain_wait_vec();
+    }
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     const uint32_t row = blockIdx.x;
@@ -116,12 +141,13 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_kernel(
         else
             ss = lanes_sumsq(xr, n);
         ss = block_sum<THR / kWave>(ss, l1);
-        s1 = rsqrtf(ss / (float)n + eps);
+        s1 = rsqrtf(ss / (float)n + post_eps);
     }
     junction_row<WF32, RES, POST, SCL, THR, GRP>(
         xr, RES ? res + (size_t)row * r_ld : nullptr, w, wp, SCL ? scalar_of(sc, sc_f32) : 1.0f,
         q + (size_t)row * n, S + (size_t)row * scales_a_row<GRP>(n),
         yo ? yo + (size_t)row * y_ld : nullptr, n, eps, wadd, s1, ybuf, l2, lm);
+    if constexpr (CH::on) gen_chain_done();
 }
 
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, uint32_t EPT, bool GRP = false>
@@ -129,7 +155,7 @@ __device__ __forceinline__ void junction_reg_row(
     const uint16_t* __restrict__ xr, uint16_t* __restrict__ rr, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ qr, float* __restrict__ Sr, uint16_t* __restrict__ yr, uint32_t n,
-    float eps, float wadd, uint16_t* ybuf, float* l1, float* l2, float* lm) {
+    float eps, float post_eps, float wadd, uint16_t* ybuf, float* l1, float* l2, float* lm) {
     const uint32_t tid = threadIdx.x;
     uint16_t xv[EPT], rv[EPT];
     float gp[EPT], gw[EPT];
@@ -156,7 +182,7 @@ __device__ __forceinline__ void junction_reg_row(
                 else ybuf[tid + e * THR] = xv[e];
             }
         if constexpr (THR != kGenSumLanes) { __syncthreads(); ss = lanes_sumsq(ybuf, n); }
-        s1 = rsqrtf(block_sum<THR / kWave>(ss, l1) / (float)n + eps);
+        s1 = rsqrtf(block_sum<THR / kWave>(ss, l1) / (float)n + post_eps);
     }
 
     float ss2 = 0.0f;
@@ -205,27 +231,52 @@ __device__ __forceinline__ void junction_reg_row(
     const float inv = 1.f / scale;
     if (tid == 0) *Sr = scale;
 
-    for (uint32_t i = tid; i < n; i += THR) {
-        const uint32_t s = i >> 4, j = i & 15;
-        const uint32_t src = (s << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
-        const int t = __float2int_rn(bf2f(ybuf[src]) * inv);
-        qr[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
+    if ((((uintptr_t)qr) & 3u) == 0u) {
+        uint32_t* q4 = (uint32_t*)qr;
+        const uint32_t n4 = n >> 2;
+        for (uint32_t u = tid; u < n4; u += THR) {
+            const uint32_t st = u >> 2, sub = u & 3u;
+            const uint32_t base = (st << 4) + ((((sub & 1u) << 1) | (sub >> 1)) << 2);
+            const uint2 yv = *(const uint2*)(ybuf + base);
+            const int t0 = __float2int_rn(bf2f((uint16_t)(yv.x & 0xffffu)) * inv);
+            const int t1 = __float2int_rn(bf2f((uint16_t)(yv.x >> 16)) * inv);
+            const int t2 = __float2int_rn(bf2f((uint16_t)(yv.y & 0xffffu)) * inv);
+            const int t3 = __float2int_rn(bf2f((uint16_t)(yv.y >> 16)) * inv);
+            const uint32_t c0 = (uint8_t)(signed char)(t0 < -128 ? -128 : (t0 > 127 ? 127 : t0));
+            const uint32_t c1 = (uint8_t)(signed char)(t1 < -128 ? -128 : (t1 > 127 ? 127 : t1));
+            const uint32_t c2 = (uint8_t)(signed char)(t2 < -128 ? -128 : (t2 > 127 ? 127 : t2));
+            const uint32_t c3 = (uint8_t)(signed char)(t3 < -128 ? -128 : (t3 > 127 ? 127 : t3));
+            q4[u] = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+        }
+    } else {
+        for (uint32_t i = tid; i < n; i += THR) {
+            const uint32_t s = i >> 4, j = i & 15;
+            const uint32_t src = (s << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
+            const int t = __float2int_rn(bf2f(ybuf[src]) * inv);
+            qr[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
+        }
     }
 }
 
-template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, uint32_t EPT, bool GRP = false>
+template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, uint32_t EPT, bool GRP = false,
+          class CH = GenUnchained>
 __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_reg_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    uint32_t n, float eps, float post_eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    if constexpr (CH::on) {
+        if constexpr (SCL) gen_chain_wait();
+        else gen_chain_wait_vec();
+    }
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     const uint32_t row = blockIdx.x;
     junction_reg_row<WF32, RES, POST, SCL, THR, EPT, GRP>(
         x + (size_t)row * x_ld, RES ? res + (size_t)row * r_ld : nullptr, w, wp, sc, sc_f32,
         q + (size_t)row * n, S + (size_t)row * scales_a_row<GRP>(n),
-        yo ? yo + (size_t)row * y_ld : nullptr, n, eps, wadd, ybuf, l1, l2, lm);
+        yo ? yo + (size_t)row * y_ld : nullptr, n, eps, post_eps, wadd, ybuf, l1, l2, lm);
+    if constexpr (CH::on) gen_chain_done();
 }
 
 enum { RQ_X = 0, RQ_RES, RQ_W, RQ_Q, RQ_S, RQ_Y, RQ_WP, RQ_SC };
@@ -266,25 +317,33 @@ static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
     if (lds > 60 * 1024) return GEN_NO(RAD_E_SHAPE);
 
     const int thr = gen_act_threads((int)M, (int)n);
-    const float eps  = (float)gen_getf(a, "eps", 1e-6);
-    const float wadd = (float)gen_getf(a, "wadd", 0.0);
+    const float eps      = (float)gen_getf(a, "eps", 1e-6);
+    const float post_eps = (float)gen_getf(a, "post_eps", (double)eps);
+    const float wadd     = (float)gen_getf(a, "wadd", 0.0);
     const uint32_t scf = sc ? (sc->dtype == RAD_F32) : 0u;
     const int use_reg = (int)gen_geti_or(a, "reg", 1);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     const int ept = !use_reg ? 0
                   : thr == 1024 ? (n <= 4096 ? 4 : n <= 6144 ? 6 : n <= 8192 ? 8 : 0)
                   : thr == 512  ? (n <= 4096 ? 8 : n <= 6144 ? 12 : n <= 8192 ? 16 : 0)
                   : 0;
 
-#define GEN_RQI8_T(WF, RS, PO, SC, T, G) emit_rc = GEN_EMIT(stream,                              \
-    (rmsnorm_quant_i8_kernel<WF, RS, PO, SC, T, G>), dim3((uint32_t)M), dim3(T), lds,            \
+#define GEN_RQI8_TC(WF, RS, PO, SC, T, G, CH_) GEN_EMIT(stream,                                  \
+    (rmsnorm_quant_i8_kernel<WF, RS, PO, SC, T, G, CH_>), dim3((uint32_t)M), dim3(T), lds,       \
     (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(rs), gen_p(w), gen_p(wp), gen_p(sc), scf,       \
-    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps, wadd,    \
-    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
-#define GEN_RQI8_R(WF, RS, PO, SC, T, E, G) emit_rc = GEN_EMIT(stream,                           \
-    (rmsnorm_quant_i8_reg_kernel<WF, RS, PO, SC, T, E, G>), dim3((uint32_t)M), dim3(T), lds,     \
-    (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(rs), gen_p(w), gen_p(wp), gen_p(sc), scf,       \
-    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps, wadd,    \
-    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
+    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps,          \
+    post_eps, wadd, (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
+#define GEN_RQI8_RC(WF, RS, PO, SC, T, E, G, CH_) GEN_EMIT(stream,                               \
+    (rmsnorm_quant_i8_reg_kernel<WF, RS, PO, SC, T, E, G, CH_>), dim3((uint32_t)M), dim3(T),     \
+    lds, (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(rs), gen_p(w), gen_p(wp), gen_p(sc), scf,  \
+    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps,          \
+    post_eps, wadd, (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
+#define GEN_RQI8_T(WF, RS, PO, SC, T, G)                                                         \
+    emit_rc = chain ? GEN_RQI8_TC(WF, RS, PO, SC, T, G, r4dchain)                                \
+                    : GEN_RQI8_TC(WF, RS, PO, SC, T, G, GenUnchained)
+#define GEN_RQI8_R(WF, RS, PO, SC, T, E, G)                                                      \
+    emit_rc = chain ? GEN_RQI8_RC(WF, RS, PO, SC, T, E, G, r4dchain)                             \
+                    : GEN_RQI8_RC(WF, RS, PO, SC, T, E, G, GenUnchained)
 #define GEN_RQI8(WF, RS, PO, SC, G)                                                              \
     do { if (thr == 1024 && ept == 4)      GEN_RQI8_R(WF, RS, PO, SC, 1024, 4, G);               \
          else if (thr == 1024 && ept == 6) GEN_RQI8_R(WF, RS, PO, SC, 1024, 6, G);               \
@@ -313,6 +372,8 @@ static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
 #undef GEN_RQI8
 #undef GEN_RQI8_R
 #undef GEN_RQI8_T
+#undef GEN_RQI8_RC
+#undef GEN_RQI8_TC
     return emit_rc;
 }
 

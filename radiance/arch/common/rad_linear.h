@@ -1009,7 +1009,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         fprintf(stderr, "radiance: fused gated quantisers have no ue8m0 form\n");
         return RAD_E_UNSUPPORTED;
     }
-    if (!gate_up || !a.x || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
+    if (!gate_up || (want_x && !a.x) || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
     /* Rotated codes feed a four-bit expert, which reads E4M3 only. */
     if (rot && a.q8_fed) return RAD_E_INVAL;
     /* Rotated int8 codes (ActQ::q8_rot) feed a down projection stored at i8a8h. */
@@ -1024,6 +1024,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                     RAD_NOWEIGHTS);
     /* The rotated op's chain, which writes the bf16 plane whether or not a consumer asked. */
     if (!op && (rot || hi8) && std::strcmp(act_name, "silu") == 0) {
+        if (!a.x) return RAD_E_INVAL;
         want_x = true;
         op = rw(b, RAD_OP(b, "silu_mul",
                    RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("dtype", g.dtype)),

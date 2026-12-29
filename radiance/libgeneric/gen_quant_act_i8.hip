@@ -12,6 +12,18 @@
 #include <hip/hip_bf16.h>
 #include <cstdint>
 
+__device__ __forceinline__ int gen_wave_sum32_i32(int v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+  return v;
+}
+
+__device__ __forceinline__ int q8_round_clamp(uint16_t h, float inv) {
+  const float v = __uint_as_float((uint32_t)h << 16) * inv;
+  const int t = __float2int_rn(v);
+  return t < -128 ? -128 : (t > 127 ? 127 : t);
+}
+
 __device__ __forceinline__ int gen_qai8_clamp(float v, float inv) {
   const int t = __float2int_rn(v * inv);
   return t < -128 ? -128 : (t > 127 ? 127 : t);
@@ -100,22 +112,36 @@ __global__ __launch_bounds__(512) void gen_quant_act_i8_vec16_kernel(
   }
   if (CH::on) gen_chain_done();
 }
-
 /* CHAIN: the chained form's wait and add (r4d_chain.h) around the same body; no block returns
- * early. */
+ * early. Vectorized 8-bf16 absmax and 4-element (8B load -> 4B packed store) fragment-order pass. */
 template <int THR, bool CHAIN = false>
 __device__ __forceinline__ void gen_quant_act_i8_body(
     const __hip_bfloat16* __restrict__ A, signed char* __restrict__ Q, float* __restrict__ S,
     int K) {
   if (CHAIN) gen_chain_wait_vec();
   const int row = blockIdx.x;
-  const __hip_bfloat16* a = A + (size_t)row * K;
+  const uint16_t* a = (const uint16_t*)(A + (size_t)row * K);
   signed char* q = Q + (size_t)row * K;
+  const bool vec16 = ((((uintptr_t)a | (uintptr_t)q) & 15u) == 0u);
 
   float m = 0.f;
-  for (int i = threadIdx.x; i < K; i += THR) {
-    const float v = __bfloat162float(a[i]);
-    m = fmaxf(m, fabsf(v));
+  if (vec16) {
+    const uint4* av = (const uint4*)a;
+    const int n8 = K >> 3;
+    for (int i = threadIdx.x; i < n8; i += THR) {
+      const uint4 w = av[i];
+      const uint32_t p[4] = { w.x, w.y, w.z, w.w };
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        m = fmaxf(m, fabsf(__uint_as_float(p[k] << 16)));
+        m = fmaxf(m, fabsf(__uint_as_float(p[k] & 0xffff0000u)));
+      }
+    }
+  } else {
+    for (int i = threadIdx.x; i < K; i += THR) {
+      const float v = __uint_as_float((uint32_t)a[i] << 16);
+      m = fmaxf(m, fabsf(v));
+    }
   }
   __shared__ float red[THR / 32];
   m = gen_wave_max32(m);
@@ -129,13 +155,28 @@ __device__ __forceinline__ void gen_quant_act_i8_body(
   if (threadIdx.x == 0) S[row] = scale;
 
   // Byte j of a k step comes from lane-half j>>3 and element j&7, i.e. source 8*((j&7)>>2) +
-  // 4*(j>>3) + (j&3) inside the step.
-  for (int i = threadIdx.x; i < K; i += THR) {
-    const int s = i >> 4, j = i & 15;
-    const int src = (s << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
-    const float v = __bfloat162float(a[src]) * inv;
-    const int t = __float2int_rn(v);
-    q[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
+  // 4*(j>>3) + (j&3) inside the step: the four 4-element sub-chunks map 0->0, 1->2, 2->1, 3->3.
+  if (vec16) {
+    const uint2* a4 = (const uint2*)a;
+    uint32_t* q4 = (uint32_t*)q;
+    const int n4 = K >> 2;
+    for (int u = threadIdx.x; u < n4; u += THR) {
+      const int st = u >> 2, sub = u & 3;
+      const int ssub = ((sub & 1) << 1) | (sub >> 1);
+      const uint2 w = a4[(st << 2) | ssub];
+      const int c0 = q8_round_clamp((uint16_t)(w.x & 0xffffu), inv);
+      const int c1 = q8_round_clamp((uint16_t)(w.x >> 16), inv);
+      const int c2 = q8_round_clamp((uint16_t)(w.y & 0xffffu), inv);
+      const int c3 = q8_round_clamp((uint16_t)(w.y >> 16), inv);
+      q4[u] = ((uint32_t)(uint8_t)c0) | ((uint32_t)(uint8_t)c1 << 8) |
+              ((uint32_t)(uint8_t)c2 << 16) | ((uint32_t)(uint8_t)c3 << 24);
+    }
+  } else {
+    for (int i = threadIdx.x; i < K; i += THR) {
+      const int s = i >> 4, j = i & 15;
+      const int src = (s << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
+      q[i] = (signed char)q8_round_clamp(a[src], inv);
+    }
   }
   if (CHAIN) gen_chain_done();
 }
@@ -170,17 +211,29 @@ __global__ __launch_bounds__(THR) void r4dchain_quant_act_i8(
 template <int THR>
 __device__ __forceinline__ void gen_quant_act_i8_asum_body(GEN_QUANT_ACT_I8_ASUM_PARAMS) {
   const int row = blockIdx.x;
-  const __hip_bfloat16* a = A + (size_t)row * K;
+  const uint16_t* a = (const uint16_t*)(A + (size_t)row * K);
   signed char* q = Q + (size_t)row * K;
   const int G = K / group;
-
-  __shared__ int gs[GEN_QAI8_MAXG];
-  for (int g = threadIdx.x; g < G; g += THR) gs[g] = 0;
+  const bool vec16 = ((((uintptr_t)a | (uintptr_t)q) & 15u) == 0u);
 
   float m = 0.f;
-  for (int i = threadIdx.x; i < K; i += THR) {
-    const float v = __bfloat162float(a[i]);
-    m = fmaxf(m, fabsf(v));
+  if (vec16) {
+    const uint4* av = (const uint4*)a;
+    const int n8 = K >> 3;
+    for (int i = threadIdx.x; i < n8; i += THR) {
+      const uint4 w = av[i];
+      const uint32_t p[4] = { w.x, w.y, w.z, w.w };
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        m = fmaxf(m, fabsf(__uint_as_float(p[k] << 16)));
+        m = fmaxf(m, fabsf(__uint_as_float(p[k] & 0xffff0000u)));
+      }
+    }
+  } else {
+    for (int i = threadIdx.x; i < K; i += THR) {
+      const float v = __uint_as_float((uint32_t)a[i] << 16);
+      m = fmaxf(m, fabsf(v));
+    }
   }
   __shared__ float red[THR / 32];
   m = gen_wave_max32(m);
@@ -193,11 +246,34 @@ __device__ __forceinline__ void gen_quant_act_i8_asum_body(GEN_QUANT_ACT_I8_ASUM
   const float inv = 1.f / scale;
   if (threadIdx.x == 0) S[row] = scale;
 
+  if (group == 128 && vec16) {
+    // One wave32 x 4 elements = 128 elements = one exact group; wave shuffle sums with no atomics.
+    const uint2* a4 = (const uint2*)a;
+    uint32_t* q4 = (uint32_t*)q;
+    const int n4 = K >> 2;
+    for (int u = threadIdx.x; u < n4; u += THR) {
+      const int st = u >> 2, sub = u & 3;
+      const int ssub = ((sub & 1) << 1) | (sub >> 1);
+      const uint2 w = a4[(st << 2) | ssub];
+      const int c0 = q8_round_clamp((uint16_t)(w.x & 0xffffu), inv);
+      const int c1 = q8_round_clamp((uint16_t)(w.x >> 16), inv);
+      const int c2 = q8_round_clamp((uint16_t)(w.y & 0xffffu), inv);
+      const int c3 = q8_round_clamp((uint16_t)(w.y >> 16), inv);
+      q4[u] = ((uint32_t)(uint8_t)c0) | ((uint32_t)(uint8_t)c1 << 8) |
+              ((uint32_t)(uint8_t)c2 << 16) | ((uint32_t)(uint8_t)c3 << 24);
+      const int gsum = gen_wave_sum32_i32(c0 + c1 + c2 + c3);
+      if ((threadIdx.x & 31) == 0) Asum[(size_t)(u >> 5) * Mpad + row] = (float)gsum;
+    }
+    return;
+  }
+
+  __shared__ int gs[GEN_QAI8_MAXG];
+  for (int g = threadIdx.x; g < G; g += THR) gs[g] = 0;
+  __syncthreads();
   for (int i = threadIdx.x; i < K; i += THR) {
     const int st = i >> 4, j = i & 15;
     const int src = (st << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
-    const int t = __float2int_rn(__bfloat162float(a[src]) * inv);
-    const int c = t < -128 ? -128 : (t > 127 ? 127 : t);
+    const int c = q8_round_clamp(a[src], inv);
     q[i] = (signed char)c;
     atomicAdd(&gs[src / group], c);
   }

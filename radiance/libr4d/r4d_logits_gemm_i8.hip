@@ -57,86 +57,100 @@ __device__ __forceinline__ float code1(uint8_t b) { return (float)(int8_t)b; }
 
 /* An IQR head (r4d_iqr.h's lm row: TB-bit codes indexing an int8 table of 2^TB entries, the row's
  * bf16 scales after its codes): TB = 0 is a byte a code (int8). The table sits
- * after the last row (lm_tab), and a kernel holds it in sixteen dwords (`tv`) for byte permutes:
- * a lookup of four codes is one v_perm a group of eight entries, the groups chosen bytewise by the
- * codes' upper bits. */
+ * after the last row (lm_tab). For TB > 0, each workgroup expands the 2^TB table once at kernel
+ * entry into a 2-code pair table in LDS (`2^(2*TB)` entries: 8 KiB uint16 int8-pairs for WMMA,
+ * 16 KiB uint32 bf16-pairs for MVM at TB = 6; 2 / 4 KiB at TB = 5). Sixteen consecutive codes then
+ * decode via 8 LDS lookups instead of a 32-perm + quarter-rate-mul register tree. */
 template <uint32_t TB>
-__device__ __forceinline__ void lm_table(const uint8_t* W, uint32_t rows, uint32_t w_ld,
-                                         uint32_t (&tv)[16]) {
-#pragma unroll
-    for (uint32_t i = 0; i < 16; ++i) tv[i] = 0u;
-    if constexpr (TB != 0) {
-        const uint32_t* t = (const uint32_t*)(W + ((size_t)rows * w_ld + 255u) / 256u * 256u);
-#pragma unroll
-        for (uint32_t i = 0; i < ((1u << TB) + 3u) / 4u; ++i) tv[i] = t[i];
+__device__ __forceinline__ constexpr uint32_t lm_pair_n() {
+    return TB ? (1u << (2u * TB)) : 1u;
+}
+template <uint32_t TB>
+__device__ __forceinline__ constexpr uint32_t lm_raw_dw() {
+    return TB == 0u ? 4u : (2u * TB + ((TB & 1u) ? 2u : 0u) + 3u) / 4u;
+}
+
+template <uint32_t TB>
+__device__ __forceinline__ void lm_stage_pair_bf16(const uint8_t* W, uint32_t rows, uint32_t w_ld,
+                                                   uint32_t* s_pair, uint32_t tid) {
+    if constexpr (TB != 0u) {
+        __shared__ uint16_t s_tb[1u << TB];
+        constexpr uint32_t N = 1u << TB, M = N - 1u, NP = 1u << (2u * TB);
+        const uint8_t* t = W + ((size_t)rows * w_ld + 255u) / 256u * 256u;
+        if (tid < N) s_tb[tid] = (uint16_t)(__float_as_uint((float)(int8_t)t[tid]) >> 16);
+        lds_barrier();
+        for (uint32_t idx = tid; idx < NP; idx += kDenseThreads)
+            s_pair[idx] = (uint32_t)s_tb[idx & M] | ((uint32_t)s_tb[idx >> TB] << 16);
+        lds_barrier();
     }
 }
-/* The table entries of four codes, one a byte of `x`. */
+
+/* Raw packed dwords for 16 consecutive codes at column c (a multiple of 16). Even TB has 2*TB
+ * bytes divisible by 4 (always 4-byte aligned, no shift); odd TB is 2-byte aligned so sh is 0 or 16. */
 template <uint32_t TB>
-__device__ __forceinline__ uint32_t lm_lookup4(uint32_t x, const uint32_t (&tv)[16]) {
-    const uint32_t lo = x & 0x07070707u;
-    uint32_t g[8];
-#pragma unroll
-    for (uint32_t i = 0; i < 8; ++i)
-        if (i < ((1u << TB) + 7u) / 8u) g[i] = __builtin_amdgcn_perm(tv[2 * i + 1], tv[2 * i], lo);
-#pragma unroll
-    for (uint32_t b = 3; b < TB; ++b) {
-        /* bytes whose bit b is set take the upper half of each pair of groups */
-        const uint32_t m = ((x >> b) & 0x01010101u) * 0xFFu;
-        const uint32_t half = 1u << (b - 3);
-#pragma unroll
-        for (uint32_t i = 0; i < 8; i += 2 * half)
-            if (i + half < ((1u << TB) + 7u) / 8u) g[i] = (g[i + half] & m) | (g[i] & ~m);
-    }
-    return g[0];
-}
-/* Sixteen consecutive codes from column c (a multiple of 16) of a row, as int8 bytes. */
+struct LmRaw {
+    uint32_t w[lm_raw_dw<TB>()];
+    uint32_t sh;
+};
+
 template <uint32_t TB>
-__device__ __forceinline__ uint4 lm_codes16(const uint8_t* __restrict__ row, uint32_t c,
-                                            const uint32_t (&tv)[16]) {
-    if constexpr (TB == 0) {
-        return *(const uint4*)(row + c);
+__device__ __forceinline__ LmRaw<TB> lm_load_raw16(const uint8_t* __restrict__ row, uint32_t c) {
+    LmRaw<TB> r;
+    if constexpr (TB == 0u) {
+        const uint4 v = *(const uint4*)(row + c);
+        r.w[0] = v.x; r.w[1] = v.y; r.w[2] = v.z; r.w[3] = v.w;
+        r.sh = 0u;
     } else {
-        /* 2*TB bytes from offset 2*TB*(c/16), read from the dword-aligned window over them */
-        constexpr uint32_t ND = (2u * TB + 3u + 3u) / 4u;
-        const uint32_t off = c / 16u * 2u * TB;
-        const uint32_t* p = (const uint32_t*)(row + (off & ~3u));
-        uint32_t w[ND];
-#pragma unroll
-        for (uint32_t i = 0; i < ND; ++i) w[i] = p[i];
-        const uint32_t sh = (off & 3u) * 8u;
-        uint32_t d[ND];
+        constexpr uint32_t ND = lm_raw_dw<TB>();
+        const uint32_t off = (c >> 4) * (2u * TB);
+        const uint8_t* p = row + ((TB & 1u) ? (off & ~3u) : off);
+        if constexpr (ND == 1u) {
+            r.w[0] = *(const uint32_t*)p;
+        } else if constexpr (ND == 2u) {
+            const uint2 v = *(const uint2*)p;
+            r.w[0] = v.x; r.w[1] = v.y;
+        } else {
+            const uint3 v = *(const uint3*)p;
+            r.w[0] = v.x; r.w[1] = v.y; r.w[2] = v.z;
+        }
+        r.sh = (TB & 1u) ? ((off & 2u) * 8u) : 0u;
+    }
+    return r;
+}
+
+template <uint32_t TB>
+__device__ __forceinline__ void lm_unpack_pairs(const LmRaw<TB>& r, uint32_t (&idx)[8]) {
+    constexpr uint32_t ND = lm_raw_dw<TB>();
+    constexpr uint32_t PW = 2u * TB, PM = (1u << PW) - 1u;
+    uint32_t d[ND];
+    if constexpr ((TB & 1u) != 0u) {
 #pragma unroll
         for (uint32_t i = 0; i < ND; ++i)
-            d[i] = __builtin_amdgcn_alignbit(i + 1u < ND ? w[i + 1u] : 0u, w[i], sh);
-        uint32_t o[4];
+            d[i] = i + 1u < ND ? __builtin_amdgcn_alignbit(r.w[i + 1u], r.w[i], r.sh)
+                               : (r.w[i] >> r.sh);
+    } else {
 #pragma unroll
-        for (uint32_t q = 0; q < 4; ++q) {
-            uint32_t x = 0;
+        for (uint32_t i = 0; i < ND; ++i) d[i] = r.w[i];
+    }
 #pragma unroll
-            for (uint32_t j = 0; j < 4; ++j) {
-                const uint32_t bit = (q * 4u + j) * TB, i = bit >> 5, s = bit & 31u;
-                const uint32_t v = (s + TB <= 32u ? d[i] >> s
-                                                  : __builtin_amdgcn_alignbit(d[i + 1u], d[i], s)) &
-                                   ((1u << TB) - 1u);
-                x |= v << (8u * j);
-            }
-            o[q] = lm_lookup4<TB>(x, tv);
-        }
-        return make_uint4(o[0], o[1], o[2], o[3]);
+    for (uint32_t p = 0; p < 8u; ++p) {
+        const uint32_t bit = p * PW, i = bit >> 5, s = bit & 31u;
+        if (s + PW <= 32u) idx[p] = (d[i] >> s) & PM;
+        else idx[p] = __builtin_amdgcn_alignbit(d[i + 1u], d[i], s) & PM;
     }
 }
-/* One code's value, for a ragged tail. */
+
+/* One code's value, for a ragged tail (c0 = code, c1 = 0 -> low half of s_pair_bf16[code]). */
 template <uint32_t TB>
 __device__ __forceinline__ float lm_code1(const uint8_t* __restrict__ row, uint32_t c,
-                                          const uint32_t (&tv)[16]) {
-    if constexpr (TB == 0) {
+                                          const uint32_t* __restrict__ s_pair_bf16) {
+    if constexpr (TB == 0u) {
         return code1(row[c]);
     } else {
         const uint32_t bit = c * TB;
         const uint32_t w = (uint32_t)row[bit >> 3] | (uint32_t)row[(bit >> 3) + 1] << 8;
         const uint32_t code = (w >> (bit & 7u)) & ((1u << TB) - 1u);
-        return (float)(int8_t)(tv[code / 4u] >> (8u * (code % 4u)));
+        return __uint_as_float(s_pair_bf16[code] << 16);
     }
 }
 
@@ -154,9 +168,8 @@ __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
                                             const uint16_t* __restrict__ X, uint32_t a_ld,
                                             uint32_t row0, uint32_t rows, uint32_t cols,
                                             uint32_t w_ld, uint32_t sc_cols, uint32_t m_real,
-                                            int lane, float* __restrict__ acc) {
-    uint32_t tv[16];
-    lm_table<TB>(W, rows, w_ld, tv);
+                                            int lane, const uint32_t* __restrict__ s_pair_bf16,
+                                            float* __restrict__ acc) {
     const uint32_t stride = kWave * 16u;
     const uint32_t full = (cols / stride) * stride;
     // The activation row a token slot reads. Above kMaxMt, M is rounded up to a multiple of four and
@@ -179,19 +192,19 @@ __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
 #pragma unroll
     for (uint32_t i = 0; i < RB * MT; ++i) acc[i] = 0.0f;
 
-    /* At MT <= 2 (kPre) each pass's weight chunk, scale and activation are loaded one pass ahead,
-     * so the loads run under the previous pass's arithmetic; otherwise the compiler waits on them
-     * before converting anything. Wider tiles cannot hold the activation a pass (MT = 32 would
-     * spill), so they load in the pass. The last pass reloads its own chunk rather than reading
-     * past the row. */
+    /* At MT <= 2 (kPre) each pass's raw weight chunk, scale and activation are loaded one pass
+     * ahead, so the loads run under the previous pass's decode and arithmetic; otherwise the
+     * compiler waits on them before converting anything. Wider tiles cannot hold the activation a
+     * pass (MT = 32 would spill), so they load in the pass. The last pass reloads its own chunk
+     * rather than reading past the row. */
     constexpr bool kPre = MT <= 2u;
-    [[maybe_unused]] uint4 wn[RB];
+    [[maybe_unused]] LmRaw<TB> wn[RB];
     [[maybe_unused]] uint32_t sn[RB];
     [[maybe_unused]] uint4 xn[kPre ? MT : 1][2];
     auto load = [&](uint32_t c) {
 #pragma unroll
         for (uint32_t r = 0; r < RB; ++r) {
-            wn[r] = lm_codes16<TB>(w[r], c, tv);
+            wn[r] = lm_load_raw16<TB>(w[r], c);
             sn[r] = srow[r][c / kBlock];
         }
         if constexpr (kPre) {
@@ -208,7 +221,7 @@ __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
     for (uint32_t c = (uint32_t)lane * 16u; c < full; c += stride) {
         float wf[RB][16];
         float sc[RB];
-        [[maybe_unused]] uint4 wc[kPre ? RB : 1];
+        [[maybe_unused]] LmRaw<TB> wc[kPre ? RB : 1];
         [[maybe_unused]] uint32_t scr[kPre ? RB : 1];
         [[maybe_unused]] uint4 xc[kPre ? MT : 1][2];
         if constexpr (kPre) {
@@ -220,18 +233,30 @@ __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
         }
 #pragma unroll
         for (uint32_t r = 0; r < RB; ++r) {
-            uint4 packed;
-            if constexpr (kPre) packed = wc[r];
-            else packed = lm_codes16<TB>(w[r], c, tv);
-            const uint32_t* pw = (const uint32_t*)&packed;
+            LmRaw<TB> raw;
+            if constexpr (kPre) raw = wc[r];
+            else raw = lm_load_raw16<TB>(w[r], c);
+            if constexpr (TB == 0u) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const v2f e01 = code_pk<false>(pw[k]);
-                const v2f e23 = code_pk<true>(pw[k]);
-                wf[r][k * 4 + 0] = e01.x;
-                wf[r][k * 4 + 1] = e01.y;
-                wf[r][k * 4 + 2] = e23.x;
-                wf[r][k * 4 + 3] = e23.y;
+                for (int k = 0; k < 4; ++k) {
+                    const v2f e01 = code_pk<false>(raw.w[k]);
+                    const v2f e23 = code_pk<true>(raw.w[k]);
+                    wf[r][k * 4 + 0] = e01.x;
+                    wf[r][k * 4 + 1] = e01.y;
+                    wf[r][k * 4 + 2] = e23.x;
+                    wf[r][k * 4 + 3] = e23.y;
+                }
+            } else {
+                uint32_t idx[8];
+                lm_unpack_pairs<TB>(raw, idx);
+                uint32_t pk[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) pk[k] = s_pair_bf16[idx[k]];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    wf[r][2 * k]     = __uint_as_float(pk[k] << 16);
+                    wf[r][2 * k + 1] = __uint_as_float(pk[k] & 0xFFFF0000u);
+                }
             }
             if constexpr (kPre) sc[r] = bscale(scr[r]);
             else sc[r] = bscale(srow[r][c / kBlock]);
@@ -271,7 +296,7 @@ __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
     for (uint32_t c = full + (uint32_t)lane; c < cols; c += kWave) {
 #pragma unroll
         for (uint32_t r = 0; r < RB; ++r) {
-            const float wv = lm_code1<TB>(w[r], c, tv), s = bscale(srow[r][c / kBlock]);
+            const float wv = lm_code1<TB>(w[r], c, s_pair_bf16), s = bscale(srow[r][c / kBlock]);
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m)
                 acc[r * MT + m] =
@@ -294,15 +319,17 @@ __global__ __launch_bounds__(kDenseThreads) void mvm_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const uint16_t* __restrict__ X, uint32_t a_ld, OT* __restrict__ out, uint32_t c_ld,
     uint32_t rows, uint32_t cols, uint32_t w_ld, uint32_t sc_cols, uint32_t m_real) {
+    __shared__ uint32_t s_pair_bf16[lm_pair_n<TB>()];
     const int tid = threadIdx.x;
     const int lane = tid & (kWave - 1);
     const int wave = tid / kWave;
+    lm_stage_pair_bf16<TB>(W, rows, w_ld, s_pair_bf16, (uint32_t)tid);
     const uint32_t step = gridDim.x * kDenseWaves * RB;
     for (uint32_t r0 = ((uint32_t)blockIdx.x * kDenseWaves + (uint32_t)wave) * RB; r0 < rows;
          r0 += step) {
         float acc[RB * MT];
         rows_dot_mt<MT, RB, SROW, TB>(W, S, X, a_ld, r0, rows, cols, w_ld, sc_cols, m_real,
-                                          lane, acc);
+                                          lane, s_pair_bf16, acc);
         // C is [M][N]: lane 0 writes MT scattered values `c_ld` apart, negligible against the
         // weight read. Rows m >= m_real are padding (M rounded up) and are discarded.
         if (lane == 0) {
@@ -389,18 +416,163 @@ __device__ __forceinline__ lm_s8v codes8_to_bf16(uint32_t lo, uint32_t hi) {
 // tile a WGP, and NW = 12 still loses). The cause is unknown.
 //
 // Waves per SIMD (R4D_WAVES): zero-padding 16B XOR-swizzled s_w fits 32 KiB exactly at FKB = 2
-// (4 WGs/WGP = 8 waves/SIMD on gfx1201's 128 KiB LDS/WGP); at FKB = 1, MT = 3 targets seven and
-// MT = 4 six.
-constexpr uint32_t lm_waves(uint32_t mt, uint32_t fkb) {
+// (4 WGs/WGP = 8 waves/SIMD on gfx1201's 128 KiB LDS/WGP); both TB = 0 and TB = 2..6 decode
+// directly into s_w via register-resident table permutes (0 extra LDS). At FKB = 1, MT = 3 targets
+// seven and MT = 4 six.
+constexpr uint32_t lm_waves(uint32_t mt, uint32_t fkb, uint32_t tb = 0u) {
+    (void)tb;
     return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 10u;
 }
 
-// The body; lm_wmma_kernel and its chained form (RadKernelChainFn) wrap it.
+template <uint32_t TB>
+__device__ __forceinline__ void lm_table(const uint8_t* W, uint32_t rows, uint32_t w_ld,
+                                         uint32_t (&tv)[16]) {
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) tv[i] = 0u;
+    if constexpr (TB != 0u) {
+        const uint32_t* t = (const uint32_t*)(W + ((size_t)rows * w_ld + 255u) / 256u * 256u);
+#pragma unroll
+        for (uint32_t i = 0; i < ((1u << TB) + 3u) / 4u; ++i) tv[i] = t[i];
+    }
+}
+
+/* Four TB-bit codes -> four int8 table values via v_perm_b32 + v_bfi_b32 (zero v_mul_lo_u32,
+ * zero LDS table traffic). `lo` holds each code's low 3 bits (0..7) per byte; `hi` holds bits
+ * [TB-1:3] per byte (0..7). */
+template <uint32_t TB>
+__device__ __forceinline__ uint32_t lm_lookup4_lh(uint32_t lo, uint32_t hi,
+                                                  const uint32_t (&tv)[16]) {
+    if constexpr (TB <= 3u) {
+        (void)hi;
+        return __builtin_amdgcn_perm(tv[1], tv[0], lo);
+    } else if constexpr (TB == 4u) {
+        const uint32_t g0 = __builtin_amdgcn_perm(tv[1], tv[0], lo);
+        const uint32_t g1 = __builtin_amdgcn_perm(tv[3], tv[2], lo);
+        const uint32_t m3 = __builtin_amdgcn_perm(0xFF00FF00u, 0xFF00FF00u, hi);
+        return (g1 & m3) | (g0 & ~m3);
+    } else if constexpr (TB == 5u) {
+        const uint32_t g0 = __builtin_amdgcn_perm(tv[1], tv[0], lo);
+        const uint32_t g1 = __builtin_amdgcn_perm(tv[3], tv[2], lo);
+        const uint32_t g2 = __builtin_amdgcn_perm(tv[5], tv[4], lo);
+        const uint32_t g3 = __builtin_amdgcn_perm(tv[7], tv[6], lo);
+        const uint32_t m3 = __builtin_amdgcn_perm(0xFF00FF00u, 0xFF00FF00u, hi);
+        const uint32_t m4 = __builtin_amdgcn_perm(0xFFFF0000u, 0xFFFF0000u, hi);
+        const uint32_t a0 = (g1 & m3) | (g0 & ~m3);
+        const uint32_t a1 = (g3 & m3) | (g2 & ~m3);
+        return (a1 & m4) | (a0 & ~m4);
+    } else {
+        const uint32_t g0 = __builtin_amdgcn_perm(tv[1],  tv[0],  lo);
+        const uint32_t g1 = __builtin_amdgcn_perm(tv[3],  tv[2],  lo);
+        const uint32_t g2 = __builtin_amdgcn_perm(tv[5],  tv[4],  lo);
+        const uint32_t g3 = __builtin_amdgcn_perm(tv[7],  tv[6],  lo);
+        const uint32_t g4 = __builtin_amdgcn_perm(tv[9],  tv[8],  lo);
+        const uint32_t g5 = __builtin_amdgcn_perm(tv[11], tv[10], lo);
+        const uint32_t g6 = __builtin_amdgcn_perm(tv[13], tv[12], lo);
+        const uint32_t g7 = __builtin_amdgcn_perm(tv[15], tv[14], lo);
+        const uint32_t m3 = __builtin_amdgcn_perm(0xFF00FF00u, 0xFF00FF00u, hi);
+        const uint32_t m4 = __builtin_amdgcn_perm(0xFFFF0000u, 0xFFFF0000u, hi);
+        const uint32_t m5 = __builtin_amdgcn_perm(0xFFFFFFFFu, 0x00000000u, hi);
+        const uint32_t a0 = (g1 & m3) | (g0 & ~m3);
+        const uint32_t a1 = (g3 & m3) | (g2 & ~m3);
+        const uint32_t a2 = (g5 & m3) | (g4 & ~m3);
+        const uint32_t a3 = (g7 & m3) | (g6 & ~m3);
+        const uint32_t b0 = (a1 & m4) | (a0 & ~m4);
+        const uint32_t b1 = (a3 & m4) | (a2 & ~m4);
+        return (b1 & m5) | (b0 & ~m5);
+    }
+}
+
+/* Decode 16 raw packed codes into 16 int8 bytes (uint4). */
+template <uint32_t TB>
+__device__ __forceinline__ uint4 lm_decode16(const LmRaw<TB>& r, const uint32_t (&tv)[16]) {
+    if constexpr (TB == 0u) {
+        (void)tv;
+        return make_uint4(r.w[0], r.w[1], r.w[2], r.w[3]);
+    } else if constexpr (TB == 6u) {
+        const uint32_t x[4] = {
+            r.w[0],
+            __builtin_amdgcn_perm(r.w[1], r.w[0], 0x0C050403u),
+            __builtin_amdgcn_perm(r.w[2], r.w[1], 0x0C040302u),
+            r.w[2] >> 8
+        };
+        uint32_t o[4];
+#pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const uint32_t a  = (x[q] & 0x00000FFFu) | ((x[q] << 4) & 0x0FFF0000u);
+            const uint32_t lo = (a & 0x00070007u) | ((a << 2) & 0x07000700u);
+            const uint32_t hi = ((a >> 3) & 0x00070007u) | ((a >> 1) & 0x07000700u);
+            o[q] = lm_lookup4_lh<6>(lo, hi, tv);
+        }
+        return make_uint4(o[0], o[1], o[2], o[3]);
+    } else if constexpr (TB == 5u) {
+        const uint32_t d0 = __builtin_amdgcn_alignbit(r.w[1], r.w[0], r.sh);
+        const uint32_t d1 = __builtin_amdgcn_alignbit(r.w[2], r.w[1], r.sh);
+        const uint32_t d2 = r.w[2] >> r.sh;
+        const uint32_t x[4] = {
+            d0,
+            __builtin_amdgcn_alignbit(d1, d0, 20u),
+            __builtin_amdgcn_alignbit(d2, d1, 8u),
+            __builtin_amdgcn_alignbit(d2, d1, 28u)
+        };
+        uint32_t o[4];
+#pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const uint32_t a  = (x[q] & 0x000003FFu) | ((x[q] << 6) & 0x03FF0000u);
+            const uint32_t lo = (a & 0x00070007u) | ((a << 3) & 0x07000700u);
+            const uint32_t hi = ((a >> 3) & 0x00030003u) | (a & 0x03000300u);
+            o[q] = lm_lookup4_lh<5>(lo, hi, tv);
+        }
+        return make_uint4(o[0], o[1], o[2], o[3]);
+    } else if constexpr (TB == 4u) {
+        const uint32_t a[4] = {
+            __builtin_amdgcn_perm(0u, r.w[0], 0x0C010C00u),
+            __builtin_amdgcn_perm(0u, r.w[0], 0x0C030C02u),
+            __builtin_amdgcn_perm(0u, r.w[1], 0x0C010C00u),
+            __builtin_amdgcn_perm(0u, r.w[1], 0x0C030C02u)
+        };
+        uint32_t o[4];
+#pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const uint32_t lo = (a[q] & 0x00070007u) | ((a[q] << 4) & 0x07000700u);
+            const uint32_t hi = ((a[q] >> 3) & 0x00010001u) | ((a[q] << 1) & 0x01000100u);
+            o[q] = lm_lookup4_lh<4>(lo, hi, tv);
+        }
+        return make_uint4(o[0], o[1], o[2], o[3]);
+    } else if constexpr (TB == 3u) {
+        const uint32_t d0 = __builtin_amdgcn_alignbit(r.w[1], r.w[0], r.sh);
+        const uint32_t d1 = r.w[1] >> r.sh;
+        const uint32_t x[4] = {
+            d0,
+            d0 >> 12,
+            __builtin_amdgcn_alignbit(d1, d0, 24u),
+            d1 >> 4
+        };
+        uint32_t o[4];
+#pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const uint32_t a  = (x[q] & 0x0000003Fu) | ((x[q] << 10) & 0x003F0000u);
+            const uint32_t lo = (a & 0x00070007u) | ((a << 5) & 0x07000700u);
+            o[q] = lm_lookup4_lh<3>(lo, 0u, tv);
+        }
+        return make_uint4(o[0], o[1], o[2], o[3]);
+    } else {
+        uint32_t o[4];
+#pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const uint32_t x  = r.w[0] >> (8u * q);
+            const uint32_t a  = (x & 0x0000000Fu) | ((x << 12) & 0x000F0000u);
+            const uint32_t lo = (a & 0x00030003u) | ((a << 6) & 0x03000300u);
+            o[q] = lm_lookup4_lh<2>(lo, 0u, tv);
+        }
+        return make_uint4(o[0], o[1], o[2], o[3]);
+    }
+}
+
+#define R4D_LMW_PARAMS const uint8_t* __restrict__ W, const uint16_t* __restrict__ A,           \
+    uint32_t a_ld, float* __restrict__ C, uint32_t c_ld, uint32_t rows, uint32_t cols,          \
+    uint32_t w_ld, uint32_t m_real
 template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
-__device__ __forceinline__ void lm_wmma_body(
-    const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, uint32_t a_ld,
-    float* __restrict__ C, uint32_t c_ld,
-    uint32_t rows, uint32_t cols, uint32_t w_ld, uint32_t m_real) {
+__device__ __forceinline__ void lm_wmma_body(R4D_LMW_PARAMS) {
     constexpr uint32_t kFK    = FKB * kBlock;              /* K a staging round */
     /* Weight rows a workgroup covers: 16 a wave, the waves split into MH halves along M that share
      * the staged tile (MH = 2: 64 rows, each half four 16-row activation tiles). */
@@ -409,10 +581,14 @@ __device__ __forceinline__ void lm_wmma_body(
      * (4 WGs/WGP) while delivering 0-conflict 2-cycle ds_load_b64 fragment reads. */
     constexpr uint32_t kWUnits = kRows * (kFK / 16u);      /* 16-byte staging units, weight */
     constexpr uint32_t kWIters = kWUnits / kDenseThreads;
+    constexpr uint32_t kBatch  = (MT >= 3u || kWIters < 8u) ? (kWIters < 4u ? kWIters : 4u) : 8u;
     constexpr bool     kPre    = MT <= 3u;                  /* activation a K step ahead, below */
     constexpr bool     kPreW   = (TB == 0u && MT == 1u && FKB == 2u && MH == 1u);
 
     __shared__ __align__(16) uint8_t s_w[kRows * kFK];
+
+    uint32_t tv[16];
+    lm_table<TB>(W, rows, w_ld, tv);
 
     const uint32_t tid  = (uint32_t)threadIdx.x;
     const uint32_t lane = tid & (kWave - 1u);
@@ -421,8 +597,6 @@ __device__ __forceinline__ void lm_wmma_body(
     const uint32_t mo   = (wv / (kDenseWaves / MH)) * 16u * MT;   /* its M half's first row */
     const uint32_t c    = lane & 15u;          /* this lane's weight row inside its 16-row tile */
     const uint32_t h    = lane >> 4;           /* which half of the K step */
-    uint32_t tv[16];
-    lm_table<TB>(W, rows, w_ld, tv);
 
     for (uint32_t base = (uint32_t)blockIdx.x * kRows; base < rows; base += gridDim.x * kRows) {
         /* Clamped, not skipped: a tail workgroup recomputes the last row; the store drops it. */
@@ -496,7 +670,7 @@ __device__ __forceinline__ void lm_wmma_body(
                 };
                 st(0u, wp0); st(1u, wp1); st(2u, wp2); st(3u, wp3);
                 st(4u, wp4); st(5u, wp5); st(6u, wp6); st(7u, wp7);
-            } else {
+            } else if constexpr (TB == 0u) {
 /* Staging loads in flight is a register decision: a round is kFK/32 uint4 units per thread (eight
  * at FKB = 2), and a full unroll holds them all live. At MT >= 3 that spills, so the unroll
  * narrows. */
@@ -507,7 +681,28 @@ __device__ __forceinline__ void lm_wmma_body(
                     const uint32_t g = base + r;
                     const uint8_t* src = W + (size_t)((g < rows) ? g : (rows - 1u)) * w_ld;
                     const uint32_t sw = (r & 7u) << 4;
-                    *(uint4*)(s_w + (size_t)r * kFK + (off ^ sw)) = lm_codes16<TB>(src, kt + off, tv);
+                    *(uint4*)(s_w + (size_t)r * kFK + (off ^ sw)) = *(const uint4*)(src + kt + off);
+                }
+            } else {
+                /* Issue a batch of raw code loads together so HBM latency hides behind decode. */
+#pragma unroll
+                for (uint32_t b = 0; b < kWIters; b += kBatch) {
+                    LmRaw<TB> raw[kBatch];
+#pragma unroll
+                    for (uint32_t j = 0; j < kBatch; ++j) {
+                        const uint32_t u = tid + (b + j) * kDenseThreads;
+                        const uint32_t r = u / (kFK / 16u), off = (u % (kFK / 16u)) * 16u;
+                        const uint32_t g = base + r;
+                        const uint8_t* src = W + (size_t)((g < rows) ? g : (rows - 1u)) * w_ld;
+                        raw[j] = lm_load_raw16<TB>(src, kt + off);
+                    }
+#pragma unroll
+                    for (uint32_t j = 0; j < kBatch; ++j) {
+                        const uint32_t u = tid + (b + j) * kDenseThreads;
+                        const uint32_t r = u / (kFK / 16u), off = (u % (kFK / 16u)) * 16u;
+                        const uint32_t sw = (r & 7u) << 4;
+                        *(uint4*)(s_w + (size_t)r * kFK + (off ^ sw)) = lm_decode16<TB>(raw[j], tv);
+                    }
                 }
             }
             lds_barrier();
@@ -614,17 +809,13 @@ __device__ __forceinline__ void lm_wmma_body(
             }
     }
 }
-
-#define R4D_LMW_PARAMS const uint8_t* __restrict__ W, const uint16_t* __restrict__ A,           \
-    uint32_t a_ld, float* __restrict__ C, uint32_t c_ld, uint32_t rows, uint32_t cols,          \
-    uint32_t w_ld, uint32_t m_real
 template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
-__global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void lm_wmma_kernel(
+__global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB, TB)) void lm_wmma_kernel(
     R4D_LMW_PARAMS) {
     lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
 }
 template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
-__global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void r4dchain_lm_wmma(
+__global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB, TB)) void r4dchain_lm_wmma(
     R4D_LMW_PARAMS) {
     r4d_chain_wait();
     lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);

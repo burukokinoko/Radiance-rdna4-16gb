@@ -1134,6 +1134,22 @@ bool read_only_by(const Program& prog, rad_weight w, const char* op) {
     return read;
 }
 
+/* DFlash2's selector codebooks (dflash.sel_pred / dflash.sel_succ) are RAD_ACCESS_VOCAB gather
+ * tables: each draft round reads only a few dozen candidate rows (~100 KiB total), so pinning
+ * them in host RAM alongside token_embd frees ~197 MiB of VRAM at negligible PCIe cost. */
+bool is_dflash_selector_table(const Program& prog, rad_weight w) {
+    bool read = false;
+    for (const OpInfo& o : prog.ops)
+        for (rad_weight ow : o.weights)
+            if (ow == w) {
+                if (o.op != "dflash_select" && o.op != "dflash_tree" &&
+                    o.op != "dflash_couple_propose")
+                    return false;
+                read = true;
+            }
+    return read;
+}
+
 /* --embedding-placement ram: the token embedding goes to the pinned host pool before any strategy
  * runs. The host pool is mapped (Pools::configure), so at the DeviceZeroCopy site the lookup
  * kernel reads its M rows over the link in place, a few KiB a decode step, and the table's VRAM

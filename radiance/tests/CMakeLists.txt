@@ -44,7 +44,7 @@ set(RAD_SUITE_CORE_TESTS
     calib_rows_device_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
-    mistrallarge5_chat_test
+    museglimmer_chat_test mistrallarge5_chat_test
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS

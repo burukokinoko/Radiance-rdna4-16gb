@@ -45,6 +45,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_qsa_select_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_ltx.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gelu_mul_quant_i8.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_silu_mul_quant_i8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_encoder_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_mhc.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_kv_resolve.hip

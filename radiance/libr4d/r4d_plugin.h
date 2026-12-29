@@ -169,6 +169,24 @@ int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+/* Muse Glimmer's sliding window (r4d_attn_paged_h128_gqa16w.hip): head_dim 128, 16 queries per
+ * KV head, window >= 1, up to q_len <= 16 (plain and tree). */
+int     r4d_rad_attn_prefill_h128_gqa16w_i8   (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa16w_i4r  (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa16w_i6r  (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa16w_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa16w_i8    (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16w_i4r   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16w_i6r   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16w_bf16  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_scratch(const RadArgs*);
+int     r4d_rad_attn_tree_decode_h128_gqa16w_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h128_gqa16w_i4r (const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h128_gqa16w_i6r (const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h128_gqa16w_bf16(const RadArgs*, RadStream);
 /* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa4w.hip): head_dim 128, 4 queries per
  * KV head, window >= 1. */
 int     r4d_rad_attn_prefill_h128_gqa4w_i8  (const RadArgs*, RadStream);
@@ -381,8 +399,8 @@ int     r4d_rad_attn_decode_h128_gqa2_i8  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa2_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa2_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa2_scratch(const RadArgs*);
-/* Sixteen queries per KV head at head_dim 128 (Nemotron-H): the gqa8 body at gqa 16
- * (r4d_attn_paged_h128_gqa16.hip). */
+/* Sixteen queries per KV head at head_dim 128 (Nemotron-H, Muse Glimmer full layers): the gqa8
+ * body at gqa 16 (r4d_attn_paged_h128_gqa16.hip). */
 int     r4d_rad_attn_prefill_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa16_bf16(const RadArgs*, RadStream);
@@ -393,6 +411,20 @@ int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h128_gqa16_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
+int     r4d_rad_attn_tree_decode_h128_gqa16_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h128_gqa16_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa16_i4r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16_i4r  (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_i4r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_tree_decode_h128_gqa16_i4r(const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa16_i6r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16_i6r  (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_tree_decode_h128_gqa16_i6r(const RadArgs*, RadStream);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
 int     r4d_rad_attn_prefill_h256_gqa12_bf16(const RadArgs*, RadStream);
@@ -762,6 +794,7 @@ int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_rmsnorm_post_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gated_quant_fp8 (const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
@@ -976,6 +1009,7 @@ int r4d_rad_attn_dense_rope_h64(const RadArgs*, RadStream);
 int r4d_rad_attn_window_small_h64_gqa7_bf16(const RadArgs*, RadStream);
 int r4d_rad_kv_store_fp8    (const RadArgs*, RadStream);
 int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);   /* i4r and i6r */
+int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs*, RadStream);   /* i4r and i6r */
 int r4d_rad_logits_gemm     (const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_cols(const RadArgs*, RadStream);
 
@@ -1084,6 +1118,7 @@ int r4d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*
 int r4d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_rmsnorm_post_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gated_had_quant_i8g   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gate_quant_fp8     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);

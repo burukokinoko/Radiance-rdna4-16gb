@@ -413,7 +413,8 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
 
     const int64_t mm = merge * merge;
     const int64_t vmm = mm * video_compression;
-    P = ctx->max_enc_patches;
+    const int64_t P_full = ctx->max_enc_patches;
+    P = P_full;
     if (ctx->shape_probe) {
         /* A sizing declare: rows follow the probe's step (rounded to whole merged rows), keeping
          * the activations out of the levels a decode step runs at. The kernel bands stay at the
@@ -421,8 +422,9 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
         const int64_t r = std::min<int64_t>(P, ctx->max_tok);
         P = std::max<int64_t>(vmm, r / vmm * vmm);
     }
-    if (P % mm || (video_pool > 1 && P < vmm)) return RAD_E_SHAPE;
+    if (P % mm || (video_pool > 1 && P < vmm) || P_full % mm) return RAD_E_SHAPE;
     const int64_t R = P / mm;
+    const int64_t R_full = P_full / mm;
     const int64_t ACC = RAD_ACCESS_PER_REQUEST;
     /* The window side in patches (the reference states it in pixels and divides by patch_size).
      * A window_attention layer's longest segment is one window. */
@@ -515,9 +517,9 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
     b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
     b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P });
     b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
-    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
+    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P_full });
     b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 });
-    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
+    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R_full }) : 0;
     b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
     b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff });
     b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff });

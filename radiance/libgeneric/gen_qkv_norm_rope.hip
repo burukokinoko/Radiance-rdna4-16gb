@@ -104,7 +104,7 @@ __device__ __forceinline__ void qkv_norm_rope_body(
     const uint32_t m = blockIdx.x / heads, hh = blockIdx.x % heads, t = threadIdx.x;
     if (m >= m_rows) return;
     const float div = rscale != 0.0f ? rscale : 1.0f;
-    const float p0 = (pos && m < n_pos) ? (float)pos[m] / div : 0.0f;
+    const float p0 = (rot > 0u && pos && m < n_pos) ? (float)pos[m] / div : 0.0f;
     constexpr size_t ROW = KV == 3 ? 2 * HD + 4 : 2 * HD;
     size_t base = 0;
     bool put = false;
@@ -163,7 +163,7 @@ __device__ __forceinline__ void qkv_norm_rope_body(
     }
     __syncthreads();
     uint16_t* const st = (KV && !isq) ? sb : nullptr;
-    if (rot > 0 && pos && m < n_pos) rotate<HD>(nb, x, p0, rot, nfreq, den, theta, yarn, st);
+    if (rot > 0u && pos && m < n_pos) rotate<HD>(nb, x, p0, rot, nfreq, den, theta, yarn, st);
     else for (uint32_t i = t; i < HD; i += HD) { x[i] = nb[i]; if (st) st[i] = nb[i]; }
     if (KV && !isq && put) {
         __syncthreads();
@@ -243,7 +243,7 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
         else if (std::strcmp(lad, "rotary")) return GEN_NO(RAD_E_UNSUPPORTED);
     }
     const long long nfreq = rot / 2;
-    const long long rot_l = (den == hd && rot < hd) ? hd : rot;
+    const long long rot_l = (rot > 0 && den == hd && rot < hd) ? hd : rot;
 
     long long M = 0, Mk = 0, Mv = 0;
     const long long q_ld = nq ? gen_rows_pitch(q, nq * hd, &M) : 0;
@@ -257,10 +257,10 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
     const uint32_t pq = nq ? (uint32_t)std::min<long long>(kGenSumLanes, hd) : (uint32_t)hd;
     const uint32_t pk = (uint32_t)std::min<long long>(kGenSumLanes, hd);
     const uint32_t pv = (uint32_t)std::min<long long>(256, hd);
-    const float eps   = (float)gen_getf(a, "eps", 1e-6);
-    const float wadd  = (float)gen_getf(a, "wadd", 0.0);
-    const float theta = (float)gen_getf(a, "theta", 10000.0);
-    const float rsc   = (float)gen_getf(a, "scale", 1.0);
+    const float eps    = (float)gen_getf(a, "eps", 1e-6);
+    const float wadd   = (float)gen_getf(a, "wadd", 0.0);
+    const float theta  = (float)gen_getf(a, "theta", 10000.0);
+    const float rsc    = (float)gen_getf(a, "scale", 1.0);
     const uint32_t heads = (uint32_t)(nq + nkv + ((vk || (!vn && !store)) ? 0 : nkv));
     const uint32_t grid_rows = gen_cliff_rows((uint32_t)M, heads, (uint32_t)(hd / kWave));
     const dim3 grid(grid_rows * heads);

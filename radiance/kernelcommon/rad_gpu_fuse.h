@@ -816,8 +816,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
  * prologue left them, which is what the kernel stores. */
 extern "C" int RAD_FUSE_FN(fuse_qkv_norm_rope_kv_store)(const RadParam* p, int n_p, uint64_t present,
                                                int step, RadFuseStep* out) {
-    (void)present;
     if (!out) return RAD_E_INVAL;
+    auto opt = [present](int i) { return opt_opd(present, i); };
     switch (step) {
     case 0: {
         Step s(out, "qkv_norm_rope");
@@ -828,7 +828,7 @@ extern "C" int RAD_FUSE_FN(fuse_qkv_norm_rope_kv_store)(const RadParam* p, int n
          .mirror_opt(p, n_p, "v_from_k").mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm")
          .mirror_opt(p, n_p, "yarn_factor").mirror_opt(p, n_p, "yarn_low")
          .mirror_opt(p, n_p, "yarn_high").mirror_opt(p, n_p, "yarn_magnitude");
-        return s.wire({ 0, 1, 2, 3, 4, 5 });
+        return s.wire({ 0, 1, 2, opt(3), opt(4), opt(5) });
     }
     case 1: {
         Step s(out, "kv_store");

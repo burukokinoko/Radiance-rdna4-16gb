@@ -124,7 +124,6 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int F16   = (OPT & O_F16)   ? 1 : 0;
     constexpr int MSKIP = (OPT & O_MSKIP) ? 1 : 0;
     constexpr int FOLDQ = (OPT & O_FOLDQ) ? 1 : 0;
-    constexpr int KLDS  = (OPT & O_KLDS0) ? 0 : 1;
     constexpr int PF16  = (OPT & O_PF16)  ? 1 : 0;
     constexpr int CTG   = (OPT & O_CONTIG) ? 1 : 0;
     constexpr int PF    = 1 << ((OPT >> 10) & 3);
@@ -136,8 +135,16 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
-    static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
+    static_assert(!I4R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "the rotated int4/int6 caches' transforms are 128 or 256 wide");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
+    // Wide verify workgroups (8..16 waves, e.g. gqa 16 at q_len 8..16) with int8 or rotated
+    // i4r/i6r KV at head_dim 128 stage widened K once per workgroup in 4.3 KiB of LDS and
+    // prefetch both K and V one tile ahead into registers, avoiding 8..16x redundant K loads
+    // and widening per warp. Bit-identical to KLDS = 0 (same widening per 8-dim chunk).
+    constexpr int I8_KLDS = ((I8 || I4R) && HEAD_DIM == 128 && TILE == 16 && NWARPS >= 8 && CTG) ? 1 : 0;
+    constexpr int KLDS    = (I8_KLDS || !(OPT & O_KLDS0)) ? 1 : 0;
+    constexpr int GPREV_I8 = (I8_KLDS && (OPT & O_GPREV)) ? 1 : 0;
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
     constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
@@ -151,7 +158,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     static_assert(!V8 || (OPT & O_CONTIG), "the code tile is read in the contiguous layout");
     constexpr int KRAW  = ((OPT & O_KRAW) && !KLDS) ? 1 : 0;
     static_assert(!KRAW || (OPT & O_CONTIG), "the raw K round reads the contiguous layout");
-    static_assert(!K6 || (!KLDS && (OPT & O_CONTIG) && !KRAW),
+    static_assert(!K6 || ((!KLDS || I8_KLDS) && (OPT & O_CONTIG) && !KRAW),
                   "k6_v4 K is widened from the paged cache, a lane's eight dims contiguous");
     static_assert(!V4 || (OPT & O_F16), "fp8_v4 widens to f16");
     constexpr int QLD   = (OPT & O_QLD)   ? 1 : 0;
@@ -253,18 +260,23 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                                                         + (size_t)qhead * HEAD_DIM
                                  : (const uint16_t*)a.q
                                    + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
-        if (I4R && (a.i4r_rot & 1)) {
-            // The query rotated as the cache's keys are (r4d_kv_i4r.h), in f32, then folded and
-            // narrowed as below. Lane (c, h) holds dims 16 t + 8 h + e, the map rot256_frag takes.
-            // Keys stored unrotated (the ablation switch) take the plain load below.
-            static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
-            static_assert(!I4R || F16, "the rotated query is packed f16");
-            uint32_t qw[16][4];
-            r4d_i4r::rot256_frag_pk(qp, lane, FOLDQ ? mul : 1.0f, qw);
-            #pragma unroll
-            for (int t = 0; t < NKS; ++t)
-                qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
-        } else {
+        bool did_i4r_rot = false;
+        if constexpr (I4R) {
+            if (a.i4r_rot & 1) {
+                // The query rotated as the cache's keys are (r4d_kv_i4r.h), in f32, then folded and
+                // narrowed as below. Lane (c, h) holds dims 16 t + 8 h + e, the map rot_frag takes.
+                // Keys stored unrotated (the ablation switch) take the plain load below.
+                static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
+                static_assert(!I4R || F16, "the rotated query is packed f16");
+                uint32_t qw[NKS][4];
+                r4d_i4r::rot_frag_pk<HEAD_DIM>(qp, lane, FOLDQ ? mul : 1.0f, qw);
+                #pragma unroll
+                for (int t = 0; t < NKS; ++t)
+                    qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
+                did_i4r_rot = true;
+            }
+        }
+        if (!did_i4r_rot) {
         #pragma unroll
         for (int t = 0; t < NKS; ++t) {
             const uint2 l0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h : 4 * h));
@@ -570,9 +582,47 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             for (int i = 0; i < NB; ++i) out[i] = bt[t0 + i];
         }
     };
+    uint2 k8c = make_uint2(0u, 0u);
+    uint32_t k8s = 0u;
+    auto fetchK8 = [&](int k0, const int* blks) {
+        if (__builtin_amdgcn_readfirstlane(warp) < 8) {
+            const int key = tid >> 4, ch = tid & 15;
+            int kk = min(k0 + key, ctx - 1);
+            if (WIN && kk < wlo0) kk = wlo0;
+            const int kb = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+            const uint8_t* rowp = (const uint8_t*)a.kv + (size_t)kb * a.kv_block_stride
+                                + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
+            if constexpr (I8) {
+                k8c = *(const uint2*)(rowp + ch * 8);
+            } else {
+                k8c.x = *(const uint32_t*)(rowp + ch * 4);
+                k8c.y = R6 ? *(const uint32_t*)(rowp + KHOFF + (ch >> 1) * 4) : 0u;
+            }
+            k8s = (uint32_t)*(const uint16_t*)(rowp + KSOFF);
+        }
+    };
+    auto storeK8 = [&]() {
+        if (__builtin_amdgcn_readfirstlane(warp) < 8) {
+            const int key = tid >> 4, ch = tid & 15;
+            uint32_t w4[4];
+            if constexpr (I8) {
+                i8x8_to_f16x4w(k8c, k8s | (k8s << 16), w4);
+            } else {
+                rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(k8c.x, k8c.y, ch & 1, k8s | (k8s << 16), w4);
+            }
+            uint16_t* kd = &sK[key * KSTR + ch * 8];
+            *(uint2*)(kd)     = make_uint2(w4[0], w4[1]);
+            *(uint2*)(kd + 4) = make_uint2(w4[2], w4[3]);
+        }
+    };
+
     int blk[NB];
     if (BTS) load_bt(t_lo * NB, blk);
     if (GPREV) fetchV(t_lo * TILE, blk);
+    if constexpr (GPREV_I8) {
+        fetchK8(t_lo * TILE, blk);
+        fetchV4(t_lo * TILE, blk);
+    }
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
         const int k0 = ti * TILE;
@@ -582,33 +632,55 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         }
         if (LDSB) lds_barrier(); else __syncthreads();
 
-        if (KLDS) {
-            #pragma unroll 1
-            for (int i = tid; i < TILE * (HEAD_DIM / 8); i += NTHR) {
-                const int key = i / (HEAD_DIM / 8), ch = i - key * (HEAD_DIM / 8);
-                int kk = min(k0 + key, ctx - 1);
-                if (WIN && kk < wlo0) kk = wlo0;
-                const int kb = BTS ? blk[(kk - k0) / BS] : bt[kk / BS];
-                const size_t o = (size_t)kb * a.kv_block_stride
-                               + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
-                uint16_t* kd = &sK[key * KSTR];
-                uint32_t w4[4];
-                if (KVP) {
-                    const uint4 r = *(const uint4*)((const uint16_t*)a.kv + o + ch * 8);
-                    w4[0] = D::from_bf16w(r.x); w4[1] = D::from_bf16w(r.y);
-                    w4[2] = D::from_bf16w(r.z); w4[3] = D::from_bf16w(r.w);
-                } else {
-                    fp8x8_to_16x4w<D>(*(const uint2*)((const uint8_t*)a.kv + o + ch * 8), w4);
+        if constexpr (GPREV_I8) {
+            storeK8();
+            storeV4();
+        } else {
+            if (KLDS) {
+                #pragma unroll 1
+                for (int i = tid; i < TILE * (HEAD_DIM / 8); i += NTHR) {
+                    const int key = i / (HEAD_DIM / 8), ch = i - key * (HEAD_DIM / 8);
+                    int kk = min(k0 + key, ctx - 1);
+                    if (WIN && kk < wlo0) kk = wlo0;
+                    const int kb = BTS ? blk[(kk - k0) / BS] : bt[kk / BS];
+                    const size_t o = (size_t)kb * a.kv_block_stride
+                                   + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
+                    uint16_t* kd = &sK[key * KSTR];
+                    uint32_t w4[4];
+                    if (KVP) {
+                        const uint4 r = *(const uint4*)((const uint16_t*)a.kv + o + ch * 8);
+                        w4[0] = D::from_bf16w(r.x); w4[1] = D::from_bf16w(r.y);
+                        w4[2] = D::from_bf16w(r.z); w4[3] = D::from_bf16w(r.w);
+                    } else if constexpr (I8) {
+                        const uint8_t* rowp = (const uint8_t*)a.kv + o;
+                        const uint32_t ksb = (uint32_t)*(const uint16_t*)(rowp + KSOFF);
+                        i8x8_to_f16x4w(*(const uint2*)(rowp + ch * 8), ksb | (ksb << 16), w4);
+                    } else if constexpr (I4R) {
+                        const uint8_t* rowp = (const uint8_t*)a.kv + o;
+                        const uint32_t ksb = (uint32_t)*(const uint16_t*)(rowp + KSOFF);
+                        rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(
+                            *(const uint32_t*)(rowp + ch * 4),
+                            R6 ? *(const uint32_t*)(rowp + KHOFF + (ch >> 1) * 4) : 0u,
+                            ch & 1, ksb | (ksb << 16), w4);
+                    } else {
+                        fp8x8_to_16x4w<D>(*(const uint2*)((const uint8_t*)a.kv + o + ch * 8), w4);
+                    }
+                    *(uint2*)(kd + ch * 8)     = make_uint2(w4[0], w4[1]);
+                    *(uint2*)(kd + ch * 8 + 4) = make_uint2(w4[2], w4[3]);
                 }
-                *(uint2*)(kd + ch * 8)     = make_uint2(w4[0], w4[1]);
-                *(uint2*)(kd + ch * 8 + 4) = make_uint2(w4[2], w4[3]);
             }
+            if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
+            else if constexpr (GPREV) { storeV(); }
+            else { stageV_chunk(k0, blk, 0); }
         }
-        if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
-        else if constexpr (GPREV) { storeV(); }
-        else { stageV_chunk(k0, blk, 0); }
         if (LDSB) lds_barrier(); else __syncthreads();
         if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
+        if constexpr (GPREV_I8) {
+            if (ti + 1 < t_hi) {
+                fetchK8(k0 + TILE, blkn);
+                fetchV4(k0 + TILE, blkn);
+            }
+        }
 
         #pragma unroll 1
         for (int mt = 0; mt < MT; ++mt) {
@@ -622,7 +694,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                      * (KVP ? 2 : 1);
             }
             // i8 and i4r: the key's one K scale, read once an m-tile.
-            const uint32_t ksb = (I8 || I4R) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
+            const uint32_t ksb = (!KLDS && (I8 || I4R)) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
             // A fragment's raw K: 8 elements of 1 byte (fp8) or 2 (bf16).
             typedef typename std::conditional<KVP != 0, r4d_u32x4, uint2>::type kraw_t;
             kraw_t kraw[KRAW ? NKS : 1];
@@ -1476,9 +1548,18 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);
     else if (nw == 3) R4D_WIN_LAUNCH(3);
+    else if (nw == 4) R4D_WIN_LAUNCH(4);
     else if constexpr (MAX_ROWS > 64) {
-        if (nw > 4) R4D_WIN_LAUNCH(8);   /* a wave past the last row computes and stores nothing */
-        else        R4D_WIN_LAUNCH(4);
+        if      (nw == 5)  R4D_WIN_LAUNCH(5);
+        else if (nw == 6)  R4D_WIN_LAUNCH(6);
+        else if (nw == 7)  R4D_WIN_LAUNCH(7);
+        else if (nw == 8)  R4D_WIN_LAUNCH(8);
+        else if constexpr (MAX_ROWS > 128) {
+            if (nw <= 12) R4D_WIN_LAUNCH(12);
+            else          R4D_WIN_LAUNCH(16);
+        } else {
+            R4D_WIN_LAUNCH(8);
+        }
     } else {
         R4D_WIN_LAUNCH(4);
     }
@@ -1487,17 +1568,18 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if (e != hipSuccess) return -100 - (int)e;
 
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
+    constexpr int ROT = (OPT & O_I4R) ? 1 : 0;
     if (splits <= 64 && jobs3 >= VECMIN && a->chain)
-        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, 1>),
+        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, 1, ROT>),
                            dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
     else if (splits <= 64 && jobs3 >= VECMIN)
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, 1>),
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, 1, 0, ROT>),
                            dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
     else if (a->chain)
-        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
+        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, 1, ROT>), dim3(jobs3),
                            dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
     else
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, 1, 0, ROT>), dim3(jobs3),
                            dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
     e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;

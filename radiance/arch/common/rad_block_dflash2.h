@@ -1861,18 +1861,26 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dflash_decl_act_pair(b, nm, "df_ffq",  "df_ffs",  dqt, dqg, qr, dg.n_ff,   &dw.ffq, &dw.ffs);
     dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
     dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
     if (o.head_w) {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        const bool ok_dt = hd == RAD_F8E4M3 || hd == RAD_I8 || (o.rerank_bf16 && hd == RAD_BF16);
+        const char* hwn = nm.f("output.weight");
+        const uint32_t hd = weight_codes_dtype(b, hwn, RAD_BF16);
+        RadEncoding he{};
+        const bool iqr_lm = (hd == RAD_U2 || hd == RAD_U3 || hd == RAD_U4 ||
+                             hd == RAD_U5 || hd == RAD_U6) &&
+                            weight_enc(b, hwn, &he) && rad_enc_plane(&he, "table") != nullptr;
+        const bool ok_dt = hd == RAD_F8E4M3 || hd == RAD_I8 || iqr_lm ||
+                           (o.rerank_bf16 && hd == RAD_BF16);
         if (ok_dt && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
             df->w_lm  = o.head_w;
             df->top_w = Dflash2::kRerankR;
         }
     }
     if (o.on_wire) RAD_ARCH_TRY(o.on_wire(b, dg, qr, sr, *df, dw, o.on_wire_ctx));
+    if (!df->w_thead) {
+        dw.dq   = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
+        dw.ds   = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
+        dw.dsum = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
+    }
     dw.dlog    = decl_b(b, nm.f("df_dlog"), df->w_thead ? RAD_F32 : dg.act_dtype,
                         {sr, Dflash2::head_rows(dg)});
 

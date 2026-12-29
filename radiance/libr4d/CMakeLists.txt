@@ -52,6 +52,9 @@ set(R4D_UNITS
   # A DFlash2 drafter's sliding window at head_dim 128, 8 queries per KV head (Qwen4-35B-A3B's,
   # 16 over 2), windowed decode and prefill.
   "r4d_attn_paged_h128_gqa8w|"
+  # Muse Glimmer's sliding window at head_dim 128, 16 queries per KV head (32 over 2, window 2048),
+  # windowed decode (plain and tree, q_len <= 16) and prefill.
+  "r4d_attn_paged_h128_gqa16w|"
   # The same drafter at TP4: 4 queries per replicated KV head.
   "r4d_attn_paged_h128_gqa4w|"
   "r4d_attn_paged_h128_gqa3|"
@@ -202,6 +205,7 @@ set(R4D_UNITS
   "r4d_prefetch|"
   "r4d_ar_ln_had_quant_i8|"
   "r4d_qk_norm_rope_gate|"
+  "r4d_qkv_norm_rope|"
   # The vocab-sharded draft head's cross-rank top-1, one id a row.
   # LiLiCorr's correlator: candidates, lattice attention, factor input, walk.
   # Inkling 2's attention (attn_paged_rel): the relative-position bias and the row sinks at head_dim
