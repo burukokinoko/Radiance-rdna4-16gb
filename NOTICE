@@ -1,0 +1,68 @@
+radiance-16gb
+Copyright 2026 burukokinoko and contributors
+
+This repository is distributed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+AI-Assisted Development Notice
+================================================================================
+
+Portions of the code optimizations, HIP/C++ patches, conversion recipe,
+automation scripts, benchmarks, and documentation in this repository were
+created with AI coding assistance and reviewed and verified on AMD RDNA4
+hardware by the maintainer.
+
+================================================================================
+Upstream Software Attribution
+================================================================================
+
+1. Radiance (https://codeberg.org/StillDeadcode/radiance)
+   Base version: v2.12.1 (commit 60883f8843138c6ba481adb0039cfbe724a920be)
+   License: Apache License, Version 2.0
+   Copyright 2026 Deadcode and the radiance contributors
+
+   The full upstream NOTICE file, including all upstream contributor credits and
+   third-party component notices, is preserved verbatim at radiance/NOTICE.
+
+   Summary of modifications to upstream Radiance v2.12.1 (Apache 2.0 Section 4(b)):
+   - Muse Glimmer 1.5 RDNA4 acceleration & fused kernels:
+     radiance/abi/rad_op_schemas.h
+     radiance/docs/OPS.md
+     radiance/kernelcommon/rad_gpu_fuse.h
+     radiance/libgeneric/{CMakeLists.txt,gen_model_bf16.hip,gen_plugin.h,
+       gen_qkv_norm_rope.hip,gen_quant_act_i8.hip,gen_rmsnorm_quant_i8.hip,
+       gen_rows.cpp,gen_silu_mul_quant_i8.hip}
+     radiance/libr4d/{CMakeLists.txt,r4d.h,r4d_plugin.h,r4d_rows.cpp,
+       r4d_shapes.cpp,r4d_selftest.cpp,r4d_fused_quant.hip,r4d_iqr_dec.h,
+       r4d_logits_gemm_i8.hip,r4d_logits_vocab.hip,r4d_qkv_norm_rope.hip}
+   - Rotated KV cache (i6r / i4r) for head_dim=128, gqa=16, block_size=16:
+     radiance/libr4d/{r4d_kv_i4r.h,r4d_attn_decode_h256_gqa6.hip,
+       r4d_attn_prefill_h256_gqa6.hip,r4d_attn_paged_h256_gqa6.hip,
+       r4d_attn_paged_gqa8.hip,r4d_attn_paged_h128_gqa16.hip,
+       r4d_attn_paged_h128_gqa16w.hip}
+   - 16 GB VRAM optimizations (IQR prefill scratch 32 MiB N-chunking, DFlash2
+     target lm_head sharing and RAM selector placement, MuseGlimmer vision
+     layer-group collision fix, lazy FFN buffer, and shape_probe fix):
+     radiance/libr4d/{r4d_gemm_iqr.hip,r4d_gemm_8a8_prefill.h}
+     radiance/core/place/{planner.h,planner.cpp}
+     radiance/arch/common/{rad_block_dflash2.h,rad_linear.h}
+     radiance/arch/museglimmer/{museglimmer.cpp,rad_block_museglimmer_vision.h}
+   - Quantization recipe, chat template, and unit/chat tests:
+     radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe
+     radiance/deploy/chat-templates/muse-glimmer-1.5-chat-template.jinja
+     radiance/tests/{CMakeLists.txt,museglimmer_test.cpp,museglimmer_chat_test.cpp}
+
+================================================================================
+Upstream Model Attribution
+================================================================================
+
+2. Muse Glimmer 1.5 30B & Muse Glimmer 1.5 30B Assistant
+   Source: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B
+           https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant
+   License: Apache License, Version 2.0
+   Usage Policy: Meta Muse Glimmer Usage Policy (see model-release/USAGE_POLICY.md)
+   Copyright Meta Platforms, Inc.
+
+   Model weights are NOT stored in this Git repository. Any quantized .rad
+   weights distributed separately from this project remain subject to the
+   upstream Apache License 2.0 and Meta's Muse Glimmer Usage Policy.

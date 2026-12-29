@@ -1,0 +1,24 @@
+# Muse Glimmer 1.5 30B (16 GB RDNA4 minimum-VRAM preset: 512K i4r KV + DFlash2 OFF + Vision in RAM)
+server:
+  host: 127.0.0.1
+  port: 8071
+memory:
+  queue-reserve: 2
+scheduler:
+  load-timeout: 900s
+models:
+  muse-glimmer-1.5:
+    model: /rad/rad/muse-glimmer-1.5/muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad
+    override-chat-template: /work/radiance/deploy/chat-templates/muse-glimmer-1.5-chat-template.jinja
+    aliases: [default, muse]
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 524288
+    kv-cache-dtype: i4r
+    max-num-batched-tokens: 1024
+    mm-max-patches: 4096
+    vision-tower-placement: ram
+    num-speculative-tokens: 0
+    prefix-cache-mib: 4096
+    checkpoint-slots: 4
+    chat-template-kwargs: '{"current_date": ""}'
