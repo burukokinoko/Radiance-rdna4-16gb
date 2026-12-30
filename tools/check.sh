@@ -63,7 +63,7 @@ if RUN_DIR="$tmp_run/pid_run" ./run.sh stop >/dev/null 2>&1; then
     echo "FAIL: run.sh stop unexpectedly succeeded on mismatched exe/ticks" >&2; exit 1
 fi
 
-# 4) Delayed-exec regression test for run.sh BACKGROUND=1:
+# 4) Delayed-exec regression test + CHECKPOINT_SLOTS / VRAM_CAP_MIB override tests for run.sh:
 #    A 150 ms delay before execve into the target ELF must record the ELF (not bash), start cleanly,
 #    and stop that exact process cleanly with no orphan surviving.
 mock_repo="$tmp_run/mock_repo"
@@ -90,8 +90,37 @@ exit 0
 SH
 chmod +x "$tmp_run/mock_bin/nohup" "$tmp_run/mock_bin/curl" "$tmp_run/mock_bin/ss" "$mock_repo/run.sh"
 mkdir -m 700 "$tmp_run/exec_run"
+# 4a) Reject invalid CHECKPOINT_SLOTS values cleanly before launching.
+for bad_ckpt in "-1" "foo" "16.5" "01" "99999999999999999999999"; do
+    if RUN_DIR="$tmp_run/exec_run" CHECK=1 CHECKPOINT_SLOTS="$bad_ckpt" \
+        MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null 2>&1; then
+        echo "FAIL: run.sh accepted invalid CHECKPOINT_SLOTS=$bad_ckpt" >&2; exit 1
+    fi
+done
+# 4b) Verify CHECK=1 reports overridden CHECKPOINT_SLOTS (int, auto, 0) and cleans up temp YAML.
+for want_ckpt in "16" "auto" "0"; do
+    chk_out=$(RUN_DIR="$tmp_run/exec_run" CHECK=1 CHECKPOINT_SLOTS="$want_ckpt" \
+        MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k)
+    if ! grep -Fxq "checkpoint-slots: $want_ckpt" <<< "$chk_out"; then
+        echo "FAIL: CHECK=1 did not report checkpoint-slots: $want_ckpt (got: $chk_out)" >&2; exit 1
+    fi
+done
+if compgen -G "$tmp_run/exec_run/override-*.yaml" >/dev/null; then
+    echo "FAIL: run.sh left behind override-*.yaml after CHECK=1" >&2; exit 1
+fi
+# 4c) Verify combined VRAM_CAP_MIB + CHECKPOINT_SLOTS + delayed-exec start/stop.
 PATH="$tmp_run/mock_bin:$PATH" RUN_DIR="$tmp_run/exec_run" BACKGROUND=1 \
+    VRAM_CAP_MIB=14336 CHECKPOINT_SLOTS=16 \
     MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null
+python3 - "$tmp_run/exec_run/active.yaml" <<'PY'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1]))
+assert cfg["memory"]["gpu-memory-mib"] == 14336, cfg["memory"]
+assert cfg["models"]["muse-glimmer-1.5"]["checkpoint-slots"] == 16, cfg["models"]
+PY
+if compgen -G "$tmp_run/exec_run/override-*.yaml" >/dev/null; then
+    echo "FAIL: run.sh left behind override-*.yaml after BACKGROUND=1" >&2; exit 1
+fi
 IFS=$'\t' read -r m_pid m_ticks m_exe <"$tmp_run/exec_run/server.state"
 want_exe=$(readlink -f "$mock_repo/radiance/build-hip/bin/radiance")
 if [[ $m_exe != "$want_exe" ]]; then
@@ -113,6 +142,16 @@ fi
 if [[ -e $tmp_run/exec_run/server.state ]]; then
     echo "FAIL: server.state not removed after clean stop" >&2; exit 1
 fi
+# 4d) Verify CHECKPOINT_SLOTS=auto writes literal "auto" into active.yaml.
+PATH="$tmp_run/mock_bin:$PATH" RUN_DIR="$tmp_run/exec_run" BACKGROUND=1 \
+    CHECKPOINT_SLOTS=auto \
+    MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null
+python3 - "$tmp_run/exec_run/active.yaml" <<'PY'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1]))
+assert cfg["models"]["muse-glimmer-1.5"]["checkpoint-slots"] == "auto", cfg["models"]
+PY
+RUN_DIR="$tmp_run/exec_run" "$mock_repo/run.sh" stop
 
 # 5) Docker communication-error & read-only logs tests for run.sh + smoke.sh stop-failure propagation.
 mkdir -m 700 "$tmp_run/dk_run"

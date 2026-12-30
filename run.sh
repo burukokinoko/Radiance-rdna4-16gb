@@ -21,15 +21,16 @@ Usage:
   ./run.sh stop | logs
 
 Environment variables:
-  MODEL_PATH     Explicit path to muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad
-  RAD_DIR        Radiance data root (default: $HOME/.local/share/radiance)
-  BUILD_DIR      Build directory name inside radiance/ (default: build-hip / build-hip-docker)
-  RUN_DIR        Per-user runtime state/log dir (default: $XDG_RUNTIME_DIR/radiance-16gb)
-  VRAM_CAP_MIB   Force a hard VRAM budget in MiB (e.g. VRAM_CAP_MIB=14336 on a 32 GB GPU)
-  BACKGROUND=1   Start native server in background and wait for /health
-  USE_DOCKER=1   Run inside Docker instead of native ROCm (uses DOCKER_IMAGE)
-  DOCKER_IMAGE   ROCm image when USE_DOCKER=1 (default: rocm/dev-ubuntu-24.04)
-  CHECK=1        Validate preset and resolved paths without launching
+  MODEL_PATH        Explicit path to muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad
+  RAD_DIR           Radiance data root (default: $HOME/.local/share/radiance)
+  BUILD_DIR         Build directory name inside radiance/ (default: build-hip / build-hip-docker)
+  RUN_DIR           Per-user runtime state/log dir (default: $XDG_RUNTIME_DIR/radiance-16gb)
+  VRAM_CAP_MIB      Force a hard VRAM budget in MiB (e.g. VRAM_CAP_MIB=14336 on a 32 GB GPU)
+  CHECKPOINT_SLOTS  Override prefix-cache checkpoint slots in host RAM (N or auto; 0 VRAM cost)
+  BACKGROUND=1      Start native server in background and wait for /health
+  USE_DOCKER=1      Run inside Docker instead of native ROCm (uses DOCKER_IMAGE)
+  DOCKER_IMAGE      ROCm image when USE_DOCKER=1 (default: rocm/dev-ubuntu-24.04)
+  CHECK=1           Validate preset and resolved paths without launching
 HELP
 }
 
@@ -345,14 +346,30 @@ trap cleanup_tmp EXIT
 
 if [[ -n ${VRAM_CAP_MIB:-} ]]; then
     [[ $VRAM_CAP_MIB =~ ^[0-9]+$ ]] || fail 'VRAM_CAP_MIB must be an integer (MiB)'
-    tmp_cfg=$(mktemp "$run_dir/cap-XXXXXX.yaml")
-    python3 - "$cfg_src" "$tmp_cfg" "$VRAM_CAP_MIB" <<'PY'
+fi
+if [[ -n ${CHECKPOINT_SLOTS:-} ]]; then
+    [[ $CHECKPOINT_SLOTS =~ ^(auto|0|[1-9][0-9]*)$ ]] || fail 'CHECKPOINT_SLOTS must be "auto" or a non-negative integer'
+fi
+if [[ -n ${VRAM_CAP_MIB:-} || -n ${CHECKPOINT_SLOTS:-} ]]; then
+    tmp_cfg=$(mktemp "$run_dir/override-XXXXXX.yaml")
+    python3 - "$cfg_src" "$tmp_cfg" "${VRAM_CAP_MIB:-}" "${CHECKPOINT_SLOTS:-}" <<'PY'
 import sys, yaml
-src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+src, dst, cap, ckpt = sys.argv[1:5]
 data = yaml.safe_load(open(src))
-mem = data.setdefault("memory", {})
-mem.pop("gpu-headroom-mib", None)
-mem["gpu-memory-mib"] = cap
+if cap:
+    mem = data.setdefault("memory", {})
+    mem.pop("gpu-headroom-mib", None)
+    mem["gpu-memory-mib"] = int(cap)
+if ckpt:
+    val = "auto" if ckpt == "auto" else int(ckpt)
+    if isinstance(val, int) and val > (1 << 63) - 1:
+        raise SystemExit("CHECKPOINT_SLOTS exceeds int64 range")
+    models = data.get("models") or {}
+    if not isinstance(models, dict) or not models:
+        raise SystemExit("Config has no models block for CHECKPOINT_SLOTS")
+    for m in models.values():
+        if isinstance(m, dict):
+            m["checkpoint-slots"] = val
 open(dst, "w").write(yaml.safe_dump(data, sort_keys=False))
 PY
     cfg_src=$tmp_cfg
@@ -378,10 +395,12 @@ while read -r key file; do
     mounts+=(-v "$path:$file:ro")
 done < <(awk '$1=="model:" || $1=="override-chat-template:" {print $1, $2}' "$cfg")
 
-echo "$preset  $cfg  http://127.0.0.1:$port/v1${VRAM_CAP_MIB:+  (VRAM_CAP=${VRAM_CAP_MIB} MiB)}"
+echo "$preset  $cfg  http://127.0.0.1:$port/v1${VRAM_CAP_MIB:+  (VRAM_CAP=${VRAM_CAP_MIB} MiB)}${CHECKPOINT_SLOTS:+  (CHECKPOINT_SLOTS=${CHECKPOINT_SLOTS})}"
 if [[ ${CHECK:-0} == 1 ]]; then
     echo "model: $resolved_model"
     [[ -n $resolved_template ]] && echo "chat-template: $resolved_template"
+    eff_ckpt=$(awk '$1=="checkpoint-slots:" {print $2; exit}' "$cfg_src")
+    [[ -n $eff_ckpt ]] && echo "checkpoint-slots: $eff_ckpt"
     echo "build: $build"
     echo "run_dir: $run_dir"
     exit 0

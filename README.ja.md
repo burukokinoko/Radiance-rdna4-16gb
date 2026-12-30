@@ -174,6 +174,7 @@ mkdir -p ~/.local/share/radiance/rad/muse-glimmer-1.5
 - `MODEL_PATH=/path/to/model.rad`: `.rad` ファイルのパスを直接指定します。
 - `RAD_DIR=/path/to/radiance`: 既定の `$HOME/.local/share/radiance` を変更します。
 - `VRAM_CAP_MIB=14336`: 大容量 GPU 上で 16 GB 枠をハード上限模擬します。
+- `CHECKPOINT_SLOTS=16`（または `auto`）: Prefix キャッシュのチェックポイントスロット数を上書きします（ピン留めホスト RAM 約 20〜41 MiB/スロット、VRAM 消費なし）。サブエージェントや複数セッションを併用する場合のキャッシュ追い出し対策に使えます。
 - `BACKGROUND=1`: ネイティブ実行をバックグラウンド起動します（`./run.sh logs` / `./run.sh stop` で管理）。
 - `CHECK=1`: 起動せずにモデル・テンプレートの解決パスを確認します。
 

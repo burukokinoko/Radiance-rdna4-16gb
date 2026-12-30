@@ -173,6 +173,7 @@ Useful environment variables for `./run.sh`:
 - `MODEL_PATH=/path/to/model.rad`: Override model location directly.
 - `RAD_DIR=/path/to/radiance`: Override the default `$HOME/.local/share/radiance` root.
 - `VRAM_CAP_MIB=14336`: Enforce a hard VRAM ceiling (useful for simulating 16 GB on 24/32 GB cards).
+- `CHECKPOINT_SLOTS=16` (or `auto`): Override prefix-cache sliding-window checkpoint slots in pinned host RAM (~20–41 MiB/slot, 0 VRAM cost; helpful for subagents or alternating multi-session workloads).
 - `BACKGROUND=1`: Run native server in background (manage with `./run.sh logs` and `./run.sh stop`).
 - `CHECK=1`: Print resolved model/template paths without starting the server.
 
