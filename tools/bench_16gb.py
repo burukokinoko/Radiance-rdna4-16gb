@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""16 GB VRAM budget verification, hard gpu-memory-mib cap testing, and speed A/B benchmark."""
+"""16 GB VRAM budget verification, hard gpu-memory-mib cap testing, and speed/vision benchmark."""
 import argparse
 import base64
-import glob
 import grp
 import hashlib
 import json
 import os
 import re
+import secrets
 import struct
 import subprocess
 import tempfile
@@ -17,9 +17,14 @@ import urllib.request
 import zlib
 from pathlib import Path
 
+from vram_monitor import VramSampler, read_vram_gib
+
 ROOT = Path(__file__).resolve().parent.parent
-BUILD = ROOT / "radiance" / "build-hip"
 USE_DOCKER = os.environ.get("USE_DOCKER", "0") == "1"
+BUILD_DIR_NAME = os.environ.get("BUILD_DIR", "build-hip-docker" if USE_DOCKER else "build-hip")
+if not re.fullmatch(r"[A-Za-z0-9._-]+", BUILD_DIR_NAME):
+    raise SystemExit(f"Invalid BUILD_DIR: {BUILD_DIR_NAME!r}")
+BUILD = ROOT / "radiance" / BUILD_DIR_NAME
 DEV_IMAGE = os.environ.get("DOCKER_IMAGE", "rocm/dev-ubuntu-24.04")
 RAD_DIR = Path(os.environ.get("RAD_DIR", str(Path.home() / ".local/share/radiance")))
 MODEL_FILENAME = "muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad"
@@ -40,25 +45,13 @@ def resolve_host_model() -> Path:
             return cand
     return RAD_DIR / "rad" / "muse-glimmer-1.5" / MODEL_FILENAME
 
+
 SHORT_PROMPTS = [
     ("ja_prose1", "日本の四季について、気候や文化・行事の違いを交えて詳しく説明してください。"),
     ("en_prose1", "Explain how a modern CPU cache hierarchy works: cache lines, set associativity, write policies, coherence, and replacement."),
     ("code_py", "Write a complete, production-ready Python module implementing a thread-safe LRU cache with per-entry TTL, stats tracking, and unit tests."),
     ("json_tbl", "Create a structured JSON catalog of 12 major sorting algorithms with fields: name, best_time, average_time, worst_time, space, stable, in_place, and best_use_case."),
 ]
-
-
-def read_vram_gib() -> float:
-    peak = 0.0
-    for p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
-        try:
-            tot = int(Path(p).with_name("mem_info_vram_total").read_text().strip())
-            if tot > (1 << 30):
-                used = int(Path(p).read_text().strip()) / (1024 ** 3)
-                peak = max(peak, used)
-        except OSError:
-            pass
-    return round(peak, 3)
 
 
 def build_long_doc(target_chars: int, tag: str) -> str:
@@ -249,11 +242,17 @@ def parse_ledger(logs: str) -> dict:
     }
 
 
-def run_session(yaml_text: str, fn, port: int = PORT):
+def _delta(a: float | None, b: float | None) -> float | None:
+    if a is None or b is None:
+        return None
+    return round(a - b, 3)
+
+
+def run_session(yaml_text: str, fn, port: int = PORT, gpu_card: str | None = None):
     fd, cfg_path = tempfile.mkstemp(prefix="r16-bench-", suffix=".yaml")
     os.close(fd)
     Path(cfg_path).write_text(yaml_text)
-    vram_before = read_vram_gib()
+    vram_before = read_vram_gib(card_spec=gpu_card, require=False)
     url = f"http://127.0.0.1:{port}"
     if not USE_DOCKER:
         lfd, log_path = tempfile.mkstemp(prefix="r16-bench-", suffix=".log")
@@ -285,8 +284,8 @@ def run_session(yaml_text: str, fn, port: int = PORT):
                 raise TimeoutError(f"Startup timeout:\n{logs[-4000:]}")
             log_f.flush()
             logs = Path(log_path).read_text(errors="replace")
-            vram_ready = read_vram_gib()
-            return fn(url, logs, vram_before, vram_ready)
+            with VramSampler(gpu_card, interval_s=0.1, require=False) as mon:
+                return fn(url, logs, vram_before, mon)
         finally:
             proc.terminate()
             try:
@@ -302,11 +301,11 @@ def run_session(yaml_text: str, fn, port: int = PORT):
                 except OSError:
                     pass
 
-    name = "radiance-16gb-bench"
-    subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    name = f"radiance-16gb-bench-{os.getpid()}-{int(time.time())}-{secrets.token_hex(4)}"
     host_model = resolve_host_model()
     cmd = [
         "docker", "run", "--pull=never", "-d", "--init", "--name", name,
+        "--label", "radiance.16gb.bench=1",
         "--network", "host",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--device", "/dev/kfd", "--device", "/dev/dri",
@@ -322,9 +321,9 @@ def run_session(yaml_text: str, fn, port: int = PORT):
         "-e", "GPU_MAX_HEAP_SIZE=100",
         DEV_IMAGE, "/build/bin/radiance", "--config", "/config.yaml",
     ]
-    cid = subprocess.check_output(cmd, text=True).strip()
-    url = f"http://127.0.0.1:{port}"
+    cid: str | None = None
     try:
+        cid = subprocess.check_output(cmd, text=True).strip()
         t0 = time.perf_counter()
         while time.perf_counter() - t0 < 240:
             st = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Running}}", cid], text=True).strip()
@@ -340,12 +339,13 @@ def run_session(yaml_text: str, fn, port: int = PORT):
             logs = subprocess.check_output(["docker", "logs", "--tail", "60", cid], stderr=subprocess.STDOUT, text=True)
             raise TimeoutError(f"Startup timeout:\n{logs}")
         logs = subprocess.check_output(["docker", "logs", cid], stderr=subprocess.STDOUT, text=True)
-        vram_ready = read_vram_gib()
-        return fn(url, logs, vram_before, vram_ready)
+        with VramSampler(gpu_card, interval_s=0.1, require=False) as mon:
+            return fn(url, logs, vram_before, mon)
     finally:
-        subprocess.run(["docker", "stop", "-t", "30", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(2.0)  # allow amdgpu VRAM accounting to settle before next run
+        if cid:
+            subprocess.run(["docker", "stop", "-t", "30", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(2.0)  # allow amdgpu VRAM accounting to settle before next run
         try:
             os.unlink(cfg_path)
         except OSError:
@@ -367,26 +367,36 @@ def cmd_vram(args):
     for name, kv, ctx, mt, mm, qr, df, sh, cap in cases:
         print(f"\n=== VRAM+CAP: {name} (hard cap={cap} MiB / {cap/1024:.2f} GiB) ===", flush=True)
         ytxt = make_yaml(kv, ctx, mt, mm, qr, df, sh, cap)
-        def probe(url, logs, vb, vr):
+
+        def probe(url, logs, vb, mon: VramSampler):
+            vr = mon.before_gib
             r = chat_stream(url, [{"role": "user", "content": "17 + 25 = ? Respond with only the number."}], 32, 0.0)
-            va = read_vram_gib()
+            va = mon.sample_now()
+            vp = mon.peak_gib
             led = parse_ledger(logs)
-            delta = round(va - vb, 3)
+            delta = _delta(vp, vb)
             print(f"  weights={led['static_weights']}  kv={led['vram_kv']}  staging={led['staging']}", flush=True)
             print(f"  arena={led['arena']}", flush=True)
             print(f"  arena_levels={led['arena_levels']}", flush=True)
             print(f"  pinned_host={led['placements']}", flush=True)
-            print(f"  sysfs: before={vb} ready={vr} after={va}  radiance_delta={delta} GiB  ans_tok={r['tokens']}", flush=True)
+            print(
+                f"  sysfs({mon.card_name}): before={vb} ready={vr} peak={vp} after={va} "
+                f"radiance_peak_delta={delta} GiB  ans_tok={r['tokens']}",
+                flush=True,
+            )
             return {
                 "cap_mib": cap,
+                "gpu_card": mon.card_name,
                 "ledger": led,
                 "vram_before_gib": vb,
                 "vram_ready_gib": vr,
+                "vram_peak_gib": vp,
                 "vram_after_gib": va,
                 "radiance_delta_gib": delta,
                 "probe": r,
             }
-        results[name] = run_session(ytxt, probe)
+
+        results[name] = run_session(ytxt, probe, gpu_card=args.gpu_card)
     out = args.out or (ROOT / "vram_16gb_results.json")
     out.write_text(json.dumps(results, indent=2, ensure_ascii=False))
     print(f"\nWrote {out}", flush=True)
@@ -402,9 +412,10 @@ def cmd_speed(args):
     for name, kv, ctx, sh, cap in cases:
         print(f"\n=== SPEED A/B: {name} (cap={cap} MiB) ===", flush=True)
         ytxt = make_yaml(kv, ctx, 1024, 4096, 2, True, sh, cap)
-        def run_ab(url, logs, vb, vr):
+
+        def run_ab(url, logs, vb, mon: VramSampler):
             chat_stream(url, [{"role": "user", "content": "Explain compilers briefly."}], 64, 0.0)
-            out = {"ledger": parse_ledger(logs), "short": {}, "long": {}}
+            out = {"gpu_card": mon.card_name, "ledger": parse_ledger(logs), "short": {}, "long": {}}
             for k, p in SHORT_PROMPTS:
                 r = chat_stream(url, [{"role": "user", "content": p}], 512, 0.0)
                 print(f"  [{name}/short/{k}] {r['tok_s']:.2f} tok/s ms/r={r['ms_per_round']} t/r={r['tok_per_round']}", flush=True)
@@ -427,12 +438,21 @@ def cmd_speed(args):
             print(f"  [{name}/128k] p={r128['prompt']} prefill={r128['prefill_tok_s']:.0f} tok/s (TTFT={r128['ttft_ms']}ms) decode={r128['tok_s']:.2f} tok/s ms/r={r128['ms_per_round']} t/r={r128['tok_per_round']}", flush=True)
             out["long"]["128k"] = r128
 
-            va = read_vram_gib()
-            out["vram_peak_delta_gib"] = round(va - vb, 3)
-            out["vram_peak_sysfs_gib"] = va
-            print(f"  === [{name}] short_agg={out['short_agg_tok_s']} tok/s (t/r={out['short_agg_t_per_r']}) vram_delta={out['vram_peak_delta_gib']} GiB (sysfs={va} GiB) ===", flush=True)
+            va = mon.sample_now()
+            vp = mon.peak_gib
+            out["vram_before_sysfs_gib"] = vb
+            out["vram_peak_sysfs_gib"] = vp
+            out["vram_after_sysfs_gib"] = va
+            out["vram_peak_delta_gib"] = _delta(vp, vb)
+            out["vram_samples"] = mon.samples
+            print(
+                f"  === [{name}] short_agg={out['short_agg_tok_s']} tok/s (t/r={out['short_agg_t_per_r']}) "
+                f"gpu={mon.card_name} peak={vp} GiB (delta={out['vram_peak_delta_gib']} GiB, after={va} GiB) ===",
+                flush=True,
+            )
             return out
-        results[name] = run_session(ytxt, run_ab)
+
+        results[name] = run_session(ytxt, run_ab, gpu_card=args.gpu_card)
     out = args.out or (ROOT / "speed_16gb_results.json")
     out.write_text(json.dumps(results, indent=2, ensure_ascii=False))
     print(f"\nWrote {out}", flush=True)
@@ -475,9 +495,16 @@ def cmd_vision(args):
         print(f"\n=== VISION ({mode}, cap={cap} MiB) ===", flush=True)
         ytxt = make_yaml("i4r", 262144, 1024, 4096, 2, True, True, cap, vision_ram=(mode == "ram"))
 
-        def run_vis(url, logs, vb, vr):
+        def run_vis(url, logs, vb, mon: VramSampler):
+            vr = mon.before_gib
             chat_stream(url, [{"role": "user", "content": "Say OK."}], 8, 0.0, reasoning_effort="none")
-            rec = {"vram_before_gib": vb, "vram_ready_gib": vr, "vram_delta_gib": round(vr - vb, 3), "passes": {}}
+            rec = {
+                "gpu_card": mon.card_name,
+                "vram_before_gib": vb,
+                "vram_ready_gib": vr,
+                "vram_delta_gib": _delta(vr, vb),
+                "passes": {},
+            }
             for rep in (1, 2):
                 rec["passes"][str(rep)] = {}
                 for (w, h, b64) in imgs:
@@ -488,17 +515,20 @@ def cmd_vision(args):
                             {"type": "text", "text": f"[run={rep}] List the 4 quadrant colors concisely."},
                         ],
                     }], 64, 0.0, reasoning_effort="none")
-                    vp = read_vram_gib()
-                    r["vram_gib"] = vp
+                    va = mon.sample_now()
+                    r["vram_after_gib"] = va
+                    r["vram_peak_so_far_gib"] = mon.peak_gib
                     rec["passes"][str(rep)][f"{w}x{h}"] = r
                     print(
                         f"  [{mode}/pass {rep}] {w}x{h}: p={r['prompt']} TTFT={r['ttft_ms']}ms "
-                        f"dec={r['tok_s']:.1f} tok/s vram={vp} GiB",
+                        f"dec={r['tok_s']:.1f} tok/s vram_after={va} GiB peak={mon.peak_gib} GiB",
                         flush=True,
                     )
+            rec["vram_peak_gib"] = mon.peak_gib
+            rec["vram_peak_delta_gib"] = _delta(mon.peak_gib, vb)
             return rec
 
-        results[mode] = run_session(ytxt, run_vis)
+        results[mode] = run_session(ytxt, run_vis, gpu_card=args.gpu_card)
     out = args.out or (ROOT / "vision_16gb_results.json")
     out.write_text(json.dumps(results, indent=2, ensure_ascii=False))
     print(f"\nWrote {out}", flush=True)
@@ -506,6 +536,7 @@ def cmd_vision(args):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--gpu-card", default=None, help="Target DRM card (e.g. card1; defaults to GPU_CARD / ROCR_VISIBLE_DEVICES)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p1 = sub.add_parser("vram", help="Verify VRAM budgets under hard gpu-memory-mib caps")
     p1.add_argument("--out", type=Path)

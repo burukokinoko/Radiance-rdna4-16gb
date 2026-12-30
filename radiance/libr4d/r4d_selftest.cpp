@@ -8373,7 +8373,8 @@ static void i8a8_row_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) 
  * scale on libquant's tcq_rb grid), `two` E4M3 scales under one f32, `rot` the fwht128 forms. */
 struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; };
 
-static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K) {
+static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K,
+                          int min_chunks = 1, bool check_reuse = false) {
     const char* row = M <= 64 ? "gemm_iqr_nt_m64" : "gemm_iqr_tiled";
     const char* ref = M <= 64 ? "gemm_i8a8_nt_m16"
                     : f.rb >= 32 ? "gemm_i8a8_rb32_tiled"
@@ -8614,12 +8615,40 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     ti[4] = T(d_yr, RAD_BF16, { M, N });
     /* The narrow IQR row splits K for 512 waves, the int8 tile for 128; the reference is pinned to
      * the IQR row's target so the two sum their partials in one order. */
-    const int rq = launch(r, tq, gp);
+    void* d_sc = nullptr;
+    int64_t sc_need = 0;
+    if (min_chunks > 1 || check_reuse) {
+        RadArgs sa = make_args(tq, gp);
+        sc_need = r->scratch ? r->scratch(&sa) : 0;
+        if (min_chunks > 1) {
+            const int64_t per_n = K + 2 * nkb;
+            const int64_t n_chunk = (per_n > 0 && sc_need > 0 && sc_need % per_n == 0) ? (sc_need / per_n) : 0;
+            const int64_t chunks = n_chunk > 0 ? (N + n_chunk - 1) / n_chunk : 0;
+            ok((std::string(nm) + ": multi-chunk N split").c_str(),
+               sc_need > 0 && sc_need < N * K && n_chunk > 0 && n_chunk < N && chunks >= min_chunks,
+               "scratch=" + std::to_string(sc_need) + " B, n_chunk=" + std::to_string(n_chunk) +
+                   ", chunks=" + std::to_string(chunks) + " (want >= " + std::to_string(min_chunks) + ")");
+        }
+        if (sc_need > 0) {
+            d_sc = dalloc((size_t)sc_need);
+            if (!d_sc) { ok(nm, false, "hipMalloc scratch failed"); dfree_all(); return; }
+        }
+    }
+    auto launch_iqr = [&]() -> int {
+        if (!check_reuse) return launch(r, tq, gp);
+        RadArgs a = make_args(tq, gp);
+        a.scratch = d_sc;
+        a.scratch_bytes = sc_need;
+        const int rc = r->launch(&a, (RadStream)nullptr);
+        return rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess ? RAD_OK : (rc ? rc : -1);
+    };
+    const int rq = launch_iqr();
     if (M <= 64 && pl.pin_split_waves) pl.pin_split_waves(512);
     const int rr = launch(ri, ti, gp);
     if (M <= 64 && pl.pin_split_waves) pl.pin_split_waves(0);
     if (rq != RAD_OK || rr != RAD_OK) {
         ok(nm, false, "rc " + std::to_string(rq) + " (int8 " + std::to_string(rr) + ")");
+        dfree_all();
         return;
     }
     std::vector<uint16_t> y((size_t)(M * N)), yr((size_t)(M * N));
@@ -8636,22 +8665,36 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     double r2 = 0.0;
     for (size_t i = 0; i < y.size(); ++i) r2 += (double)h_bf16(yr[i]) * h_bf16(yr[i]);
     const float rms = (float)std::sqrt(r2 / (double)y.size());
-    int64_t bad = 0, first = -1;
-    double e2 = 0.0;
-    for (size_t i = 0; i < y.size(); ++i) {
-        const float a = h_bf16(y[i]), b = h_bf16(yr[i]);
-        e2 += (double)(a - b) * (a - b);
-        const bool off = exact ? y[i] != yr[i]
-                               : !(std::fabs(a - b) <= std::ldexp(std::fabs(b), -7) + std::ldexp(rms, -8));
-        if (off) { if (first < 0) first = (int64_t)i; ++bad; }
+    auto check_output = [&](const char* label, const std::vector<uint16_t>& got) {
+        int64_t bad = 0, first = -1;
+        double e2 = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const float a = h_bf16(got[i]), b = h_bf16(yr[i]);
+            e2 += (double)(a - b) * (a - b);
+            const bool off = exact ? got[i] != yr[i]
+                                   : !(std::fabs(a - b) <= std::ldexp(std::fabs(b), -7) + std::ldexp(rms, -8));
+            if (off) { if (first < 0) first = (int64_t)i; ++bad; }
+        }
+        const double rel = std::sqrt(e2 / (r2 > 0 ? r2 : 1.0));
+        ok(label, bad == 0, bad ? std::to_string(bad) + " of " + std::to_string(got.size()) +
+                                      " outputs differ from the int8 row's, first [" +
+                                      std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
+                                      std::to_string(h_bf16(got[(size_t)first])) + " vs " +
+                                      std::to_string(h_bf16(yr[(size_t)first])) + ", rms " + std::to_string(rms)
+                                : exact ? "the int8 row's bytes" : "the int8 row's to a rounding, rel_l2 " + std::to_string(rel));
+    };
+    check_output(nm, y);
+    if (check_reuse) {
+        (void)hipMemset(d_y, 0xAA, (size_t)(M * N) * 2);
+        const int rq2 = launch_iqr();
+        if (rq2 != RAD_OK) {
+            ok((std::string(nm) + ": reused scratch").c_str(), false, "rc " + std::to_string(rq2));
+        } else {
+            std::vector<uint16_t> y2((size_t)(M * N));
+            dget_into(d_y, y2);
+            check_output((std::string(nm) + ": reused scratch").c_str(), y2);
+        }
     }
-    const double rel = std::sqrt(e2 / (r2 > 0 ? r2 : 1.0));
-    ok(nm, bad == 0, bad ? std::to_string(bad) + " of " + std::to_string(y.size()) +
-                               " outputs differ from the int8 row's, first [" +
-                               std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
-                               std::to_string(h_bf16(y[(size_t)first])) + " vs " +
-                               std::to_string(h_bf16(yr[(size_t)first])) + ", rms " + std::to_string(rms)
-                         : exact ? "the int8 row's bytes" : "the int8 row's to a rounding, rel_l2 " + std::to_string(rel));
     dfree_all();
 }
 
@@ -41735,12 +41778,13 @@ static void device_phase(const Plugin& pl) {
             };
             for (const IqrCase& f : fs)
                 for (const auto& s : kIqrShapes) iqr_gemm_case(pl, f, s[0], s[1], s[2]);
-            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944);
-            /* Multi-chunk N (> kPrefillNChunk = 4096) for both kRowF32 and kBf16 scales. */
-            iqr_gemm_case(pl, { 6, 3, 0, 16, 1, false, true, true }, 278, 5120, 1024);
-            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 8192, 1024);
-            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, false }, 278, 5120, 1024);
-            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, false }, 278, 8192, 1024);
+            /* Multi-chunk N (> 32 MiB prefill scratch budget) across kRowF32, kBf16, and kE4m3Tensor scales,
+             * including uneven tail chunks and back-to-back scratch/counter reuse. */
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944, 3, true);
+            iqr_gemm_case(pl, { 6, 3, 0, 16, 1, false, true, true }, 278, 8448, 4096, 2, true);
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 8448, 4096, 2, true);
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, false }, 278, 8448, 4096, 2, true);
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, true, true, false }, 278, 8448, 4096, 2, true);
         }
         struct BiasSpec { int64_t M, N, K; int act; bool bias, pitch; bool f32 = false; };
         for (const BiasSpec& s : {

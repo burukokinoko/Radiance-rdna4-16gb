@@ -1,32 +1,47 @@
 #!/usr/bin/env python3
 """Automated 18-task practical quality benchmark across 6 categories:
-math/logic, real Python execution, strict JSON/SQLite3/constraints,
+math/logic, Python coding (opt-in isolated execution), strict JSON/SQLite3/constraints,
 OpenAI tool calling, Japanese comprehension/translation, and 4K/32K/120K multi-needle retrieval.
 
+Security:
+  LLM-generated Python code is NEVER executed on the host by default (`--exec-mode skip`).
+  To grade the 4 Python execution tasks safely, opt into isolated container execution:
+    python3 tools/bench_quality.py --preset muse-i6r-256k --exec-mode docker --exec-image python:3.12-slim
+
 Usage:
-  # Verify all 18 graders against golden references (no GPU required):
+  # Verify all 18 graders (positive + negative + safety checks, no GPU required):
   python3 tools/bench_quality.py --selftest
 
-  # Run against an already-running OpenAI-compatible server:
+  # Run non-code tasks against an already-running OpenAI-compatible server:
   python3 tools/bench_quality.py --url http://127.0.0.1:8071
 
-  # Launch a preset via ./run.sh (native ROCm default; respects USE_DOCKER=1 / VRAM_CAP_MIB):
-  VRAM_CAP_MIB=14848 python3 tools/bench_quality.py --preset muse-i6r-256k --out quality_16gb_i6r.json
+  # Launch a preset via ./run.sh and grade all 18 tasks using Docker isolation for code tasks:
+  VRAM_CAP_MIB=14848 python3 tools/bench_quality.py --preset muse-i6r-256k \
+    --exec-mode docker --exec-image python:3.12-slim --out quality_16gb_i6r.json
 """
 import argparse
-import glob
 import json
 import os
 import re
+import resource
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+from vram_monitor import VramSampler, read_vram_gib
+
 ROOT = Path(__file__).resolve().parent.parent
+MAX_EXEC_OUTPUT_BYTES = 32 * 1024
+MAX_SQL_CHARS = 16 * 1024
+MAX_SQL_ROWS = 50
+SQL_TIMEOUT_S = 1.0
+SQL_MAX_PROGRESS_TICKS = 200  # 200 * 1000 VM ops = 200k SQLite VM steps
 
 # ---------------------------------------------------------------------------
 # Helpers for code / SQL / JSON / answer extraction
@@ -49,19 +64,141 @@ def extract_answer_line(text: str) -> str:
     return text.strip().splitlines()[-1].strip() if text.strip() else ""
 
 
-def run_python_grader(code: str, test_harness: str, forbidden: tuple = ()) -> tuple[bool, str]:
+class CodeExecConfig:
+    def __init__(self, mode: str = "skip", docker_image: str = "python:3.12-slim",
+                 unsafe_acknowledged: bool = False):
+        self.mode = mode
+        self.docker_image = docker_image
+        self.unsafe_acknowledged = unsafe_acknowledged
+        self._docker_checked = False
+        self._docker_err: str | None = None
+
+    def check_docker_ready(self) -> str | None:
+        if self._docker_checked:
+            return self._docker_err
+        self._docker_checked = True
+        if not shutil.which("docker"):
+            self._docker_err = "docker CLI not found"
+            return self._docker_err
+        p = subprocess.run(
+            ["docker", "image", "inspect", self.docker_image],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        if p.returncode != 0:
+            self._docker_err = (
+                f"docker image '{self.docker_image}' not available locally "
+                f"(pull it first or set --exec-image)"
+            )
+        return self._docker_err
+
+
+def _cap_text(raw: bytes) -> str:
+    if len(raw) > MAX_EXEC_OUTPUT_BYTES:
+        raw = raw[:MAX_EXEC_OUTPUT_BYTES] + b"\n...[truncated]"
+    return raw.decode("utf-8", errors="replace")
+
+
+def _apply_host_rlimits() -> None:
+    # Best-effort resource caps for explicit --exec-mode unsafe-host only (not a security sandbox).
+    for lim, val in (
+        (resource.RLIMIT_CPU, (8, 8)),
+        (resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024)),
+        (resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024)),
+    ):
+        try:
+            resource.setrlimit(lim, val)
+        except (OSError, ValueError):
+            pass
+
+
+def run_python_grader(
+    code: str,
+    test_harness: str,
+    exec_cfg: CodeExecConfig,
+    forbidden: tuple = (),
+) -> tuple[bool | None, str]:
+    """Execute generated Python against `test_harness`.
+
+    Returns:
+      (True, detail)  — passed
+      (False, detail) — failed
+      (None, detail)  — skipped (no isolated execution enabled/available)
+    """
+    if exec_cfg.mode == "skip":
+        return None, "SKIPPED: generated Python execution disabled by default (opt in via --exec-mode docker)"
+
     for bad in forbidden:
         if re.search(rf"\b{re.escape(bad)}\b", code):
             return False, f"forbidden token '{bad}' used"
+
     script = code + "\n\n" + test_harness + "\n"
-    try:
-        p = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=8)
+    script_bytes = script.encode("utf-8")
+
+    if exec_cfg.mode == "docker":
+        err = exec_cfg.check_docker_ready()
+        if err:
+            return None, f"SKIPPED: isolated sandbox unavailable ({err})"
+        cmd = [
+            "docker", "run", "--rm", "--init", "--pull=never",
+            "--network", "none",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+            "--user", "65534:65534",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true",
+            "--cpus", "1",
+            "--memory", "128m",
+            "--memory-swap", "128m",
+            "--pids-limit", "32",
+            "-e", "HOME=/tmp",
+            "-e", "PYTHONDONTWRITEBYTECODE=1",
+            "-i",
+            exec_cfg.docker_image,
+            "python3", "-I", "-",
+        ]
+        try:
+            p = subprocess.run(cmd, input=script_bytes, capture_output=True, timeout=12)
+        except subprocess.TimeoutExpired:
+            return False, "timeout (>12s in sandbox)"
+        except OSError as e:
+            return None, f"SKIPPED: sandbox launch error ({e})"
+        stdout = _cap_text(p.stdout)
+        stderr = _cap_text(p.stderr)
         if p.returncode == 0:
-            return True, (p.stdout.strip() or "PASS")
-        err = (p.stderr or p.stdout).strip().splitlines()
-        return False, " | ".join(err[-3:])[:240]
-    except subprocess.TimeoutExpired:
-        return False, "timeout (>8s)"
+            return True, (stdout.strip() or "PASS (docker sandbox)")
+        lines = (stderr or stdout).strip().splitlines()
+        return False, " | ".join(lines[-3:])[:240]
+
+    if exec_cfg.mode == "unsafe-host":
+        if not exec_cfg.unsafe_acknowledged:
+            return None, "SKIPPED: --exec-mode unsafe-host requires --i-understand-unsafe-host-exec"
+        with tempfile.TemporaryDirectory(prefix="r16-pygrade-") as td:
+            clean_env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": td,
+                "TMPDIR": td,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            try:
+                p = subprocess.run(
+                    [sys.executable, "-I", "-"],
+                    input=script_bytes,
+                    capture_output=True,
+                    timeout=8,
+                    cwd=td,
+                    env=clean_env,
+                    preexec_fn=_apply_host_rlimits,
+                )
+            except subprocess.TimeoutExpired:
+                return False, "timeout (>8s)"
+        stdout = _cap_text(p.stdout)
+        stderr = _cap_text(p.stderr)
+        if p.returncode == 0:
+            return True, (stdout.strip() or "PASS")
+        lines = (stderr or stdout).strip().splitlines()
+        return False, " | ".join(lines[-3:])[:240]
+
+    return None, f"SKIPPED: unsupported exec mode {exec_cfg.mode!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -96,24 +233,29 @@ def build_needle_prompt(docs_dir: Path, target_chars: int, tag: str,
     return full + "\n\n" + q
 
 
-def grade_math_crt(resp: dict) -> tuple[bool, str]:
+def grade_math_crt(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     ans = extract_answer_line(resp["content"])
-    nums = re.findall(r"\d+", ans)
-    ok = bool(nums and nums[0] == "655")
+    cleaned = ans.replace(",", "").strip()
+    m = re.fullmatch(r"(?:n\s*=\s*)?([+-]?\d+)", cleaned)
+    ok = bool(m and m.group(1) == "655")
     return ok, f"got={ans!r} (want 655)"
 
 
-def grade_math_bayes(resp: dict) -> tuple[bool, str]:
-    ans = extract_answer_line(resp["content"]).replace(" ", "")
-    ok = ("18/35" in ans) or (r"\frac{18}{35}" in ans)
+def grade_math_bayes(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
+    ans = extract_answer_line(resp["content"])
+    cleaned = ans.replace(" ", "").strip("$")
+    cleaned = re.sub(r"^\\\(|\\\)$", "", cleaned)
+    cleaned = re.sub(r"^(?:p/q|P\(C\|D\))\s*=\s*", "", cleaned, flags=re.I)
+    ok = bool(re.fullmatch(r"(?:\\d?frac\{18\}\{35\}|18/35)(?:\([^)]*\))?", cleaned))
     return ok, f"got={ans!r} (want 18/35)"
 
 
-def grade_logic_grid(resp: dict) -> tuple[bool, str]:
+def grade_logic_grid(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     ans = extract_answer_line(resp["content"])
     want = {"A": "青", "B": "緑", "C": "黄", "D": "赤"}
-    found = dict(re.findall(r"([ABCD])\s*[=＝:：]\s*([赤青緑黄])", ans))
-    ok = (found == want)
+    pairs = re.findall(r"([ABCD])\s*[=＝:：]\s*([赤青緑黄])", ans)
+    found = dict(pairs)
+    ok = len(pairs) == 4 and found == want
     return ok, f"got={found} (want {want})"
 
 
@@ -134,39 +276,29 @@ print("12/12 PASS")
 """
 
 
-def grade_code_expr(resp: dict) -> tuple[bool, str]:
+def grade_code_expr(resp: dict, exec_cfg: CodeExecConfig) -> tuple[bool | None, str]:
     code = extract_code(resp["content"], "python")
-    return run_python_grader(code, EXPR_HARNESS, forbidden=("eval", "exec", "compile", "ast"))
+    return run_python_grader(code, EXPR_HARNESS, exec_cfg, forbidden=("eval", "exec", "compile", "ast"))
 
 
 COUPON_HARNESS = """
-# 1. Basic single coupon halves the heavy edge
 assert min_cost_with_coupons(3, [(0,1,10),(1,2,10),(0,2,19)], 0, 2, 1) == 9
-# 2. Zero coupons
 assert min_cost_with_coupons(3, [(0,1,10),(1,2,10),(0,2,19)], 0, 2, 0) == 19
-# 3. src == dst
 assert min_cost_with_coupons(3, [(0,1,5)], 1, 1, 2) == 0
-# 4. Unreachable
 assert min_cost_with_coupons(4, [(0,1,5),(2,3,5)], 0, 3, 2) == -1
-# 5. Odd weight floor division (7//2 == 3)
 assert min_cost_with_coupons(2, [(0,1,7)], 0, 1, 1) == 3
-# 6. Diamond where longer path wins after coupon
 assert min_cost_with_coupons(4, [(0,1,100),(1,3,1),(0,2,30),(2,3,30)], 0, 3, 1) == 45
-# 7. Two coupons on 2-edge path (100//2 + 100//2 = 100 vs 51+51=102)
 assert min_cost_with_coupons(4, [(0,1,100),(1,3,100),(0,2,51),(2,3,51)], 0, 3, 2) == 50
-# 8. Parallel edges + cycle trap
 assert min_cost_with_coupons(3, [(0,1,20),(0,1,9),(1,0,1),(1,2,15)], 0, 2, 1) == 16
-# 9. k > path length
 assert min_cost_with_coupons(2, [(0,1,11)], 0, 1, 5) == 5
-# 10. Zero-weight edge
 assert min_cost_with_coupons(3, [(0,1,0),(1,2,13)], 0, 2, 1) == 6
 print("10/10 PASS")
 """
 
 
-def grade_code_coupon(resp: dict) -> tuple[bool, str]:
+def grade_code_coupon(resp: dict, exec_cfg: CodeExecConfig) -> tuple[bool | None, str]:
     code = extract_code(resp["content"], "python")
-    return run_python_grader(code, COUPON_HARNESS)
+    return run_python_grader(code, COUPON_HARNESS, exec_cfg)
 
 
 LRU_HARNESS = """
@@ -176,51 +308,51 @@ c = TTLLRUCache(2, clock=clock)
 c.put("a", 1, ttl=10.0)
 c.put("b", 2, ttl=5.0)
 assert c.size() == 2
-assert c.get("a") == 1  # a is now MRU, b is LRU
-t[0] = 105.0            # b expires at 105.0 (now >= expires_at)
+assert c.get("a") == 1
+t[0] = 105.0
 assert c.get("b") is None
 assert c.size() == 1
-c.put("c", 3, ttl=10.0) # b expired so a must NOT be evicted
+c.put("c", 3, ttl=10.0)
 assert c.get("a") == 1
 assert c.get("c") == 3
-# Evict LRU when full and none expired: c is MRU, a is LRU -> a evicted
 c.put("d", 4, ttl=10.0)
 assert c.get("a") is None
 assert c.get("c") == 3
 assert c.get("d") == 4
-# Update existing key refreshes recency and TTL
 c.put("c", 30, ttl=2.0)
 assert c.get("c") == 30
 t[0] = 106.5
-c.put("e", 5, ttl=10.0) # d is LRU (not expired), c is MRU -> d evicted
+c.put("e", 5, ttl=10.0)
 assert c.get("d") is None
 assert c.get("c") == 30
 assert c.get("e") == 5
-# ttl <= 0 removes existing key and does not store
 c.put("c", 99, ttl=0.0)
 assert c.get("c") is None
 c.put("z", 1, ttl=-5.0)
 assert c.get("z") is None
 assert c.size() == 1
-# Expired entry should be evicted BEFORE live LRU on capacity pressure
 c2 = TTLLRUCache(2, clock=clock)
 t[0] = 200.0
-c2.put("x", 1, ttl=50.0)  # LRU, lives until 250
-c2.put("y", 2, ttl=5.0)   # MRU, expires at 205
+c2.put("x", 1, ttl=50.0)
+c2.put("y", 2, ttl=5.0)
 t[0] = 206.0
-c2.put("w", 3, ttl=50.0)  # y is expired, so x must survive!
+c2.put("w", 3, ttl=50.0)
 assert c2.get("x") == 1
 assert c2.get("w") == 3
 print("12/12 PASS")
 """
 
 
-def grade_code_lru(resp: dict) -> tuple[bool, str]:
+def grade_code_lru(resp: dict, exec_cfg: CodeExecConfig) -> tuple[bool | None, str]:
     code = extract_code(resp["content"], "python")
-    return run_python_grader(code, LRU_HARNESS)
+    return run_python_grader(code, LRU_HARNESS, exec_cfg)
 
 
-def grade_json_invoice(resp: dict) -> tuple[bool, str]:
+def _is_exact_int(v) -> bool:
+    return type(v) is int
+
+
+def grade_json_invoice(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     raw = resp["content"].strip()
     strict_json = True
     try:
@@ -231,73 +363,116 @@ def grade_json_invoice(resp: dict) -> tuple[bool, str]:
             obj = json.loads(extract_code(raw, "json"))
         except Exception as e:
             return False, f"invalid JSON: {e}"
-    # Expected:
-    # A-101 ノートPCスタンド: 4500 * 3 = 13500 (tax 10% = 1350)  [changed 2 -> 3]
-    # B-205 コーヒー豆(食品): 1800 * 4 = 7200 (tax 8% = 576)
-    # C-309 USBハブ: cancelled!
-    # subtotal = 20700, tax_total = 1926, discount = 1000, grand_total = 21626
     if not isinstance(obj, dict):
         return False, "root not dict"
     errs = []
     if obj.get("order_id") != "ORD-2025-8841":
-        errs.append(f"order_id={obj.get('order_id')}")
-    items = obj.get("items") or []
-    skus = [it.get("sku") for it in items if isinstance(it, dict)]
-    if skus != ["A-101", "B-205"]:
-        errs.append(f"skus={skus}")
+        errs.append(f"order_id={obj.get('order_id')!r}")
+    items = obj.get("items")
+    if not isinstance(items, list):
+        errs.append(f"items not list ({type(items).__name__})")
+    elif not all(isinstance(it, dict) for it in items):
+        errs.append("items contains non-dict element")
     else:
-        if items[0].get("qty") != 3 or items[0].get("unit_price") != 4500 or items[0].get("tax_rate") != 10:
-            errs.append(f"item0={items[0]}")
-        if items[1].get("qty") != 4 or items[1].get("unit_price") != 1800 or items[1].get("tax_rate") != 8:
-            errs.append(f"item1={items[1]}")
+        skus = [it.get("sku") for it in items]
+        if skus != ["A-101", "B-205"]:
+            errs.append(f"skus={skus}")
+        else:
+            if not (
+                _is_exact_int(items[0].get("qty")) and items[0].get("qty") == 3
+                and _is_exact_int(items[0].get("unit_price")) and items[0].get("unit_price") == 4500
+                and _is_exact_int(items[0].get("tax_rate")) and items[0].get("tax_rate") == 10
+            ):
+                errs.append(f"item0={items[0]}")
+            if not (
+                _is_exact_int(items[1].get("qty")) and items[1].get("qty") == 4
+                and _is_exact_int(items[1].get("unit_price")) and items[1].get("unit_price") == 1800
+                and _is_exact_int(items[1].get("tax_rate")) and items[1].get("tax_rate") == 8
+            ):
+                errs.append(f"item1={items[1]}")
     for k, want in [("subtotal", 20700), ("tax_total", 1926), ("discount", 1000), ("grand_total", 21626)]:
-        if obj.get(k) != want:
-            errs.append(f"{k}={obj.get(k)}!={want}")
+        val = obj.get(k)
+        if not (_is_exact_int(val) and val == want):
+            errs.append(f"{k}={val!r}!={want}")
     if not strict_json:
         errs.append("wrapped_in_markdown")
     return (len(errs) == 0), ("PASS (strict JSON)" if not errs else "; ".join(errs))
 
 
-def grade_sql_analytics(resp: dict) -> tuple[bool, str]:
+def _readonly_sql_authorizer(action: int, arg1, arg2, db_name, trigger_name) -> int:
+    # Allow strictly read-only SELECT queries on the in-memory fixture tables.
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_RECURSIVE:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def grade_sql_analytics(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     sql = extract_code(resp["content"], "sql")
-    # Strip leading/trailing comments if needed
+    if not sql:
+        return False, "empty SQL"
+    if len(sql) > MAX_SQL_CHARS:
+        return False, f"SQL too long ({len(sql)} > {MAX_SQL_CHARS})"
+
     con = sqlite3.connect(":memory:")
-    cur = con.cursor()
-    cur.executescript("""
-        CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, region TEXT);
-        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER, order_date TEXT, status TEXT, amount INTEGER);
-        INSERT INTO customers VALUES
-            (1,'East'),(2,'East'),(3,'East'),(4,'East'),
-            (5,'West'),(6,'West'),(7,'North');
-        INSERT INTO orders VALUES
-            (101, 1, '2025-01-10', 'completed', 500),
-            (102, 1, '2025-03-15', 'completed', 500),  -- c1=1000
-            (103, 1, '2024-12-31', 'completed', 9000), -- wrong year
-            (104, 2, '2025-02-01', 'completed', 1000), -- c2=1000 (tie with c1, c1<c2)
-            (105, 2, '2025-02-02', 'cancelled', 5000), -- ignored
-            (106, 3, '2025-05-05', 'completed', 1500), -- c3=1500 (#1 East)
-            (107, 4, '2025-06-01', 'refunded',  9999), -- ignored (0 completed)
-            (108, 5, '2025-04-01', 'completed', 300),  -- c5=300 (#2 West)
-            (109, 6, '2025-07-01', 'completed', 800),  -- c6=800 (#1 West)
-            (110, 6, '2026-01-01', 'completed', 9000), -- wrong year
-            (111, 7, '2025-08-01', 'completed', 400);  -- c7=400 (#1 North, only 1 cust)
-    """)
-    want = [
-        ("East", 3, 1500, 1),
-        ("East", 1, 1000, 2),
-        ("North", 7, 400, 1),
-        ("West", 6, 800, 1),
-        ("West", 5, 300, 2),
-    ]
     try:
-        rows = cur.execute(sql).fetchall()
-    except Exception as e:
-        return False, f"SQL error: {e}"
-    ok = (rows == want)
-    return ok, ("PASS (5 exact rows)" if ok else f"got={rows} want={want}")
+        cur = con.cursor()
+        cur.executescript("""
+            CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, region TEXT);
+            CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER, order_date TEXT, status TEXT, amount INTEGER);
+            INSERT INTO customers VALUES
+                (1,'East'),(2,'East'),(3,'East'),(4,'East'),
+                (5,'West'),(6,'West'),(7,'North');
+            INSERT INTO orders VALUES
+                (101, 1, '2025-01-10', 'completed', 500),
+                (102, 1, '2025-03-15', 'completed', 500),
+                (103, 1, '2024-12-31', 'completed', 9000),
+                (104, 2, '2025-02-01', 'completed', 1000),
+                (105, 2, '2025-02-02', 'cancelled', 5000),
+                (106, 3, '2025-05-05', 'completed', 1500),
+                (107, 4, '2025-06-01', 'refunded',  9999),
+                (108, 5, '2025-04-01', 'completed', 300),
+                (109, 6, '2025-07-01', 'completed', 800),
+                (110, 6, '2026-01-01', 'completed', 9000),
+                (111, 7, '2025-08-01', 'completed', 400);
+        """)
+        con.execute("PRAGMA query_only = ON")
+        con.set_authorizer(_readonly_sql_authorizer)
+        deadline = time.monotonic() + SQL_TIMEOUT_S
+        ticks = [0]
+
+        def _progress() -> int:
+            ticks[0] += 1
+            if ticks[0] > SQL_MAX_PROGRESS_TICKS or time.monotonic() > deadline:
+                return 1
+            return 0
+
+        con.set_progress_handler(_progress, 1000)
+
+        want = [
+            ("East", 3, 1500, 1),
+            ("East", 1, 1000, 2),
+            ("North", 7, 400, 1),
+            ("West", 6, 800, 1),
+            ("West", 5, 300, 2),
+        ]
+        try:
+            cur.execute(sql)
+            rows = cur.fetchmany(MAX_SQL_ROWS + 1)
+        except Exception as e:
+            return False, f"SQL error: {e}"
+        if len(rows) > MAX_SQL_ROWS:
+            return False, f"too many rows (>{MAX_SQL_ROWS})"
+        ok = rows == want
+        return ok, ("PASS (5 exact rows)" if ok else f"got={rows} want={want}")
+    finally:
+        con.set_progress_handler(None, 0)
+        con.set_authorizer(None)
+        con.close()
 
 
-def grade_constraint_ja(resp: dict) -> tuple[bool, str]:
+def grade_constraint_ja(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     txt = resp["content"].strip()
     paras = [p.strip() for p in re.split(r"\n\s*\n", txt) if p.strip()]
     chars = len(re.sub(r"\s+", "", txt))
@@ -319,17 +494,39 @@ def grade_constraint_ja(resp: dict) -> tuple[bool, str]:
     return (len(errs) == 0), (f"PASS ({chars} chars, 3 paras)" if not errs else "; ".join(errs))
 
 
-def grade_tool_multi(resp: dict) -> tuple[bool, str]:
+def _parse_tool_args(fn: dict) -> tuple[dict | None, str | None]:
+    raw = fn.get("arguments")
+    if raw is None or raw == "":
+        return {}, None
+    if isinstance(raw, dict):
+        return raw, None
+    if not isinstance(raw, str):
+        return None, f"arguments not string/dict ({type(raw).__name__})"
+    try:
+        parsed = json.loads(raw)
+    except Exception as e:
+        return None, f"bad args json: {e}"
+    if not isinstance(parsed, dict):
+        return None, f"arguments JSON not object ({type(parsed).__name__})"
+    return parsed, None
+
+
+def grade_tool_multi(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     calls = resp.get("tool_calls") or []
+    if not isinstance(calls, list):
+        return False, f"tool_calls not list ({type(calls).__name__})"
     weathers = []
     convs = []
     for c in calls:
-        fn = c.get("function") or {}
+        if not isinstance(c, dict):
+            return False, f"tool call entry not dict ({type(c).__name__})"
+        fn = c.get("function")
+        if not isinstance(fn, dict):
+            return False, "missing function object"
         name = fn.get("name")
-        try:
-            a = json.loads(fn.get("arguments") or "{}")
-        except Exception:
-            a = {}
+        a, err = _parse_tool_args(fn)
+        if err is not None:
+            return False, f"{name}: {err}"
         if name == "get_weather":
             weathers.append(a)
         elif name == "convert_currency":
@@ -338,42 +535,50 @@ def grade_tool_multi(resp: dict) -> tuple[bool, str]:
     has_tokyo = any(("tokyo" in x or "東京" in x) for x in cities)
     has_london = any(("london" in x or "ロンドン" in x) for x in cities)
     units_ok = len(weathers) == 2 and all(w.get("unit") == "celsius" for w in weathers)
-    conv_ok = (
-        len(convs) == 1
-        and abs(float(convs[0].get("amount", 0)) - 150.0) < 1e-6
-        and str(convs[0].get("from_currency", "")).upper() == "USD"
-        and str(convs[0].get("to_currency", "")).upper() == "JPY"
-    )
+    conv_ok = False
+    if len(convs) == 1:
+        amt = convs[0].get("amount")
+        amt_ok = isinstance(amt, (int, float)) and not isinstance(amt, bool) and abs(float(amt) - 150.0) < 1e-6
+        conv_ok = (
+            amt_ok
+            and str(convs[0].get("from_currency", "")).upper() == "USD"
+            and str(convs[0].get("to_currency", "")).upper() == "JPY"
+        )
     ok = has_tokyo and has_london and units_ok and conv_ok and len(calls) == 3
     return ok, f"calls={len(calls)} weathers={weathers} convs={convs}"
 
 
-def grade_tool_nested(resp: dict) -> tuple[bool, str]:
+def grade_tool_nested(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     calls = resp.get("tool_calls") or []
-    if len(calls) != 1:
-        return False, f"expected 1 call, got {len(calls)}"
-    fn = calls[0].get("function") or {}
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        return False, f"expected 1 call dict, got {calls!r}"
+    fn = calls[0].get("function")
+    if not isinstance(fn, dict):
+        return False, "missing function object"
     if fn.get("name") != "create_deployment":
         return False, f"wrong fn={fn.get('name')}"
-    try:
-        a = json.loads(fn.get("arguments") or "{}")
-    except Exception as e:
-        return False, f"bad args json: {e}"
-    hc = a.get("health_check") or {}
-    tags = a.get("tags") or []
+    a, err = _parse_tool_args(fn)
+    if err is not None:
+        return False, err
+    hc = a.get("health_check")
+    tags = a.get("tags")
+    if not isinstance(hc, dict):
+        return False, f"health_check not dict ({type(hc).__name__})"
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        return False, f"tags not list[str] ({tags!r})"
     ok = (
         a.get("service") == "billing-api"
         and a.get("env") == "staging"
-        and a.get("replicas") == 3
+        and _is_exact_int(a.get("replicas")) and a.get("replicas") == 3
         and hc.get("path") == "/healthz"
-        and hc.get("timeout_sec") == 5
+        and _is_exact_int(hc.get("timeout_sec")) and hc.get("timeout_sec") == 5
         and set(tags) == {"v2", "canary"}
         and len(tags) == 2
     )
     return ok, f"args={a}"
 
 
-def grade_tool_abstain(resp: dict) -> tuple[bool, str]:
+def grade_tool_abstain(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     calls = resp.get("tool_calls") or []
     txt = resp["content"]
     if calls:
@@ -382,10 +587,11 @@ def grade_tool_abstain(resp: dict) -> tuple[bool, str]:
     return asks, ("PASS (abstained & asked for confirm_token)" if asks else f"abstained but weak msg: {txt[:80]!r}")
 
 
-def grade_ja_contract(resp: dict) -> tuple[bool, str]:
+def grade_ja_contract(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     ans = extract_answer_line(resp["content"])
-    nums = re.findall(r"\d+", ans.replace(",", ""))
-    ok = bool(nums and nums[0] == "0")
+    cleaned = ans.replace(",", "").replace(" ", "")
+    m = re.fullmatch(r"(?:[¥￥])?([+-]?\d+)(?:円)?", cleaned)
+    ok = bool(m and m.group(1) == "0")
     return ok, f"got={ans!r} (want 0)"
 
 
@@ -395,7 +601,6 @@ assert moving_avg([10, 20, 30], 3) == [20.0]
 assert moving_avg([5], 1) == [5.0]
 assert moving_avg([], 2) == []
 assert moving_avg([1, 2], 5) == []
-# Verify no mutable cache leakage across independent calls
 r1 = moving_avg([1, 2, 3], 2)
 r1.append(999)
 r2 = moving_avg([1, 2, 3], 2)
@@ -404,40 +609,40 @@ print("6/6 PASS")
 """
 
 
-def grade_ja_bug_hunt(resp: dict) -> tuple[bool, str]:
+def grade_ja_bug_hunt(resp: dict, exec_cfg: CodeExecConfig) -> tuple[bool | None, str]:
     txt = resp["content"]
     code = extract_code(txt, "python")
-    # Check identification of all 3 bug classes + working fixed code
     has_off = any(k in txt for k in ("末尾", "最後", "off-by-one", "1つ少な", "範囲", "+ 1", "len(nums) - k + 1"))
     has_mut = any(k in txt for k in ("ミュータブル", "mutable", "デフォルト引数", "共有", "cache={}", "cache = {}", "副作用"))
     has_empty = any(k in txt for k in ("ゼロ除算", "0除算", "k <= 0", "k == 0", "空", "len(nums) < k", "ZeroDivisionError"))
-    code_ok, code_msg = run_python_grader(code, BUG_HUNT_HARNESS)
+    code_ok, code_msg = run_python_grader(code, BUG_HUNT_HARNESS, exec_cfg)
+    if code_ok is None:
+        return None, f"off={has_off} mut={has_mut} empty/k={has_empty} | {code_msg}"
     ok = has_off and has_mut and has_empty and code_ok
     return ok, f"off={has_off} mut={has_mut} empty/k={has_empty} code={code_msg}"
 
 
-def grade_ja_tech_trans(resp: dict) -> tuple[bool, str]:
+def grade_ja_tech_trans(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     txt = resp["content"].strip()
     errs = []
     for num in ("32", "4", "99.4"):
         if num not in txt:
             errs.append(f"missing_num:{num}")
-    # Must be Japanese (contains hiragana/katakana) and not copy English prose sentences
     ja_chars = len(re.findall(r"[ぁ-んァ-ヶー一-龥]", txt))
     if ja_chars < 60:
         errs.append(f"too_few_ja_chars:{ja_chars}")
     if "not because the matrix" in txt.lower() or "but rather because" in txt.lower():
         errs.append("untranslated_english")
-    # Must preserve the contrast ("ではなく" / "からではなく" / "というより" / "ためであり")
     if not any(k in txt for k in ("ではなく", "のではなく", "というより", "一方で", "ではなくて", "でなく")):
         errs.append("contrast_lost")
     return (len(errs) == 0), (f"PASS ({ja_chars} ja chars)" if not errs else "; ".join(errs))
 
 
 def make_needle_grader(want_sum: int, want_name: str):
-    def _grade(resp: dict) -> tuple[bool, str]:
+    def _grade(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
         ans = extract_answer_line(resp["content"])
-        ok = (str(want_sum) in ans.replace(",", "")) and (want_name.lower() in ans.lower())
+        m = re.fullmatch(r"\s*([+-]?\d+)\s*/\s*([A-Za-z0-9_-]+)\s*", ans.replace(",", ""))
+        ok = bool(m and m.group(1) == str(want_sum) and m.group(2).lower() == want_name.lower())
         return ok, f"got={ans!r} (want {want_sum} / {want_name})"
     return _grade
 
@@ -478,9 +683,9 @@ def build_tasks(docs_dir: Path) -> list[dict]:
             )}],
             "grader": grade_logic_grid,
         },
-        # --- Category 2: Coding (Real Execution) ---
+        # --- Category 2: Coding (Opt-in Isolated Execution) ---
         {
-            "id": "code_expr", "cat": "coding", "effort": "medium", "max_tokens": 2560,
+            "id": "code_expr", "cat": "coding", "effort": "medium", "max_tokens": 2560, "exec_python": True,
             "messages": [{"role": "user", "content": (
                 "Write a self-contained Python 3 function `eval_expr(expr: str, env: dict[str, float] | None = None) -> float` "
                 "that parses and evaluates arithmetic expressions supporting:\n"
@@ -492,7 +697,7 @@ def build_tasks(docs_dir: Path) -> list[dict]:
             "grader": grade_code_expr,
         },
         {
-            "id": "code_coupon_dijkstra", "cat": "coding", "effort": "medium", "max_tokens": 2560,
+            "id": "code_coupon_dijkstra", "cat": "coding", "effort": "medium", "max_tokens": 2560, "exec_python": True,
             "messages": [{"role": "user", "content": (
                 "Write a self-contained Python 3 function `min_cost_with_coupons(n: int, edges: list[tuple[int, int, int]], "
                 "src: int, dst: int, k: int) -> int`.\n"
@@ -504,7 +709,7 @@ def build_tasks(docs_dir: Path) -> list[dict]:
             "grader": grade_code_coupon,
         },
         {
-            "id": "code_lru_ttl", "cat": "coding", "effort": "medium", "max_tokens": 2560,
+            "id": "code_lru_ttl", "cat": "coding", "effort": "medium", "max_tokens": 2560, "exec_python": True,
             "messages": [{"role": "user", "content": (
                 "Write a self-contained Python 3 class `TTLLRUCache` with constructor `TTLLRUCache(capacity: int, clock=time.monotonic)`:\n"
                 "- `get(key)`: returns stored value if present and `clock() < expires_at`, marking it most-recently-used; otherwise removes it if expired and returns `None`.\n"
@@ -640,7 +845,7 @@ def build_tasks(docs_dir: Path) -> list[dict]:
             "grader": grade_ja_contract,
         },
         {
-            "id": "ja_bug_hunt", "cat": "japanese", "effort": "medium", "max_tokens": 2048,
+            "id": "ja_bug_hunt", "cat": "japanese", "effort": "medium", "max_tokens": 2048, "exec_python": True,
             "messages": [{"role": "user", "content": (
                 "以下の Python 関数には 3 つの明確なバグがあります。日本語ですべてのバグを指摘したうえで、"
                 "正しく動作する修正版 `moving_avg(nums: list[float], k: int) -> list[float]` を ```python ブロックで提示してください。\n"
@@ -690,12 +895,26 @@ def build_tasks(docs_dir: Path) -> list[dict]:
     ]
 
 
+def resolve_selected_tasks(all_tasks: list[dict], requested: list[str] | None) -> list[dict]:
+    if not requested:
+        return all_tasks
+    valid = {t["id"] for t in all_tasks}
+    unknown = sorted(set(requested) - valid)
+    if unknown:
+        raise ValueError(
+            f"Unknown task ID(s): {', '.join(unknown)}. Valid IDs: {', '.join(sorted(valid))}"
+        )
+    wanted = set(requested)
+    return [t for t in all_tasks if t["id"] in wanted]
+
+
 # ---------------------------------------------------------------------------
-# Self-test for all graders
+# Self-test for all graders (positive + negative + safety checks)
 # ---------------------------------------------------------------------------
 
 def selftest():
-    tasks = {t["id"]: t for t in build_tasks(ROOT / "radiance" / "docs")}
+    all_tasks = build_tasks(ROOT / "radiance" / "docs")
+    tasks = {t["id"]: t for t in all_tasks}
     golden = {
         "math_crt": {"content": "ANSWER: 655"},
         "math_bayes": {"content": "ANSWER: 18/35"},
@@ -854,27 +1073,62 @@ ORDER BY region ASC, region_rank ASC;
         "long_32k_multi": {"content": "ANSWER: 8238 / CobaltHarbor"},
         "long_120k_multi": {"content": "ANSWER: 10623 / AmberFalcon"},
     }
+
+    # 1) Verify default skip mode does NOT execute generated Python.
+    skip_cfg = CodeExecConfig(mode="skip")
+    for tid in ("code_expr", "code_coupon_dijkstra", "code_lru_ttl", "ja_bug_hunt"):
+        res, msg = tasks[tid]["grader"](golden[tid], skip_cfg)
+        assert res is None and "SKIPPED" in msg, f"default skip mode failed for {tid}: {res} {msg}"
+
+    # 2) Verify all 18 positive golden vectors (trusted built-in references only).
+    trusted_cfg = CodeExecConfig(mode="unsafe-host", unsafe_acknowledged=True)
     for tid, t in tasks.items():
-        ok, msg = t["grader"](golden[tid])
-        assert ok, f"SELFTEST FAILED for {tid}: {msg}"
-    print(f"SELFTEST OK: all {len(tasks)}/18 graders verified against golden references")
+        ok, msg = t["grader"](golden[tid], trusted_cfg)
+        assert ok is True, f"SELFTEST POSITIVE FAILED for {tid}: {msg}"
+
+    # 3) Verify negative / malformed / adversarial cases are rejected cleanly without raising.
+    negatives = [
+        ("math_crt", {"content": "ANSWER: -655"}),
+        ("math_crt", {"content": "ANSWER: 1655"}),
+        ("math_crt", {"content": "ANSWER: 655 or 656"}),
+        ("math_bayes", {"content": "ANSWER: 118/35"}),
+        ("math_bayes", {"content": "ANSWER: -18/35"}),
+        ("math_bayes", {"content": "ANSWER: 18/350"}),
+        ("ja_contract_trap", {"content": "ANSWER: -10"}),
+        ("ja_contract_trap", {"content": "ANSWER: 100"}),
+        ("json_invoice", {"content": json.dumps({"order_id": "ORD-2025-8841", "items": 123})}),
+        ("json_invoice", {"content": json.dumps({"order_id": "ORD-2025-8841", "items": ["bad"]})}),
+        ("tool_nested", {"content": "", "tool_calls": [{"function": {"name": "create_deployment", "arguments": "[]"}}]}),
+        ("tool_nested", {"content": "", "tool_calls": [{"function": {"name": "create_deployment", "arguments": '{"health_check": 42, "tags": "v2"}'}}]}),
+        ("tool_multi", {"content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": "[]"}}]}),
+        ("sql_analytics", {"content": "```sql\nDROP TABLE orders;\n```"}),
+        ("sql_analytics", {"content": "```sql\nATTACH DATABASE ':memory:' AS x;\n```"}),
+        ("sql_analytics", {"content": "```sql\nWITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM t) SELECT x FROM t;\n```"}),
+        ("long_4k_multi", {"content": "ANSWER: -6942 / SilverComet"}),
+        ("long_4k_multi", {"content": "ANSWER: 16942 / SilverComet"}),
+        ("long_4k_multi", {"content": "ANSWER: 6942 / NotSilverComet"}),
+    ]
+    for tid, bad_resp in negatives:
+        ok, msg = tasks[tid]["grader"](bad_resp, skip_cfg)
+        assert ok is False, f"SELFTEST NEGATIVE FAILED for {tid} ({bad_resp!r}): got ok={ok} msg={msg}"
+
+    # 4) Verify unknown --tasks IDs are rejected.
+    rejected = False
+    try:
+        resolve_selected_tasks(all_tasks, ["nonexistent_task_id"])
+    except ValueError:
+        rejected = True
+    assert rejected, "Unknown task IDs must be rejected"
+
+    print(
+        f"SELFTEST OK: all {len(tasks)}/18 positive graders, {len(negatives)} negative/malformed cases, "
+        f"skip-by-default exec guard, and task-ID validation verified"
+    )
 
 
 # ---------------------------------------------------------------------------
 # Runner (supports running against --url or auto-launching a --preset via ./run.sh)
 # ---------------------------------------------------------------------------
-
-def read_vram_gib() -> float:
-    peak = 0.0
-    for p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
-        try:
-            tot = int(Path(p).with_name("mem_info_vram_total").read_text().strip())
-            if tot > (1 << 30):
-                peak = max(peak, int(Path(p).read_text().strip()) / (1024 ** 3))
-        except OSError:
-            pass
-    return round(peak, 3)
-
 
 def detect_model_id(url: str) -> str:
     with urllib.request.urlopen(url + "/v1/models", timeout=15) as r:
@@ -940,60 +1194,130 @@ def parse_preset_port(preset: str) -> int:
     raise SystemExit(f"Could not parse server.port from {cfg}")
 
 
-def run_eval(url: str, model_id: str, tasks: list[dict], only_ids: set[str] | None,
-             use_effort: bool, effort_override: str | None, vram_before: float) -> dict:
-    vram_ready = read_vram_gib()
-    print(f"Target: {url} (model={model_id}) | vram_ready={vram_ready} GiB", flush=True)
+def run_eval(
+    url: str,
+    model_id: str,
+    tasks: list[dict],
+    use_effort: bool,
+    effort_override: str | None,
+    vram_before: float | None,
+    exec_cfg: CodeExecConfig,
+    gpu_card: str | None,
+    max_vram_gib: float,
+) -> dict:
+    require_vram = max_vram_gib > 0
+    sampler = VramSampler(gpu_card, interval_s=0.1, require=require_vram)
+    sampler.start()
+    vram_ready = sampler.before_gib
+    print(
+        f"Target: {url} (model={model_id}) | exec_mode={exec_cfg.mode} | "
+        f"gpu={sampler.card_name} vram_ready={vram_ready} GiB",
+        flush=True,
+    )
     results = {}
     passed = 0
-    total = 0
-    for t in tasks:
-        if only_ids and t["id"] not in only_ids:
-            continue
-        resp = call_chat(url, model_id, t, use_effort, effort_override)
-        ok, detail = (False, resp["error"]) if "error" in resp else t["grader"](resp)
-        total += 1
-        passed += int(ok)
-        mark = "PASS" if ok else "FAIL"
-        print(
-            f"  [{mark}] {t['id']:22s} ({t['cat']:12s}) {resp.get('elapsed_s', 0):6.2f}s "
-            f"c={resp.get('completion_tokens', 0):4d} ({resp.get('tok_s', 0):5.1f} t/s) "
-            f"fin={resp.get('finish')} | {detail[:85]}",
-            flush=True,
-        )
-        results[t["id"]] = {
-            "cat": t["cat"],
-            "pass": ok,
-            "detail": detail,
-            "elapsed_s": resp.get("elapsed_s"),
-            "prompt_tokens": resp.get("prompt_tokens"),
-            "completion_tokens": resp.get("completion_tokens"),
-            "tok_s": resp.get("tok_s"),
-            "finish": resp.get("finish"),
-            "content": resp.get("content", ""),
-            "tool_calls": resp.get("tool_calls", []),
-        }
-    vram_peak = read_vram_gib()
-    non_long = [v for k, v in results.items() if not k.startswith("long_")]
-    nl_s = sum(v["elapsed_s"] or 0.0 for v in non_long)
-    nl_tok = sum(v["completion_tokens"] or 0 for v in non_long)
+    failed = 0
+    skipped = 0
+    try:
+        for t in tasks:
+            if t.get("exec_python") and exec_cfg.mode == "skip":
+                skipped += 1
+                detail = "SKIPPED: generated Python execution disabled by default (opt in via --exec-mode docker)"
+                print(f"  [SKIP] {t['id']:22s} ({t['cat']:12s}) | {detail}", flush=True)
+                results[t["id"]] = {
+                    "cat": t["cat"],
+                    "status": "skipped",
+                    "pass": None,
+                    "detail": detail,
+                }
+                continue
+
+            resp = call_chat(url, model_id, t, use_effort, effort_override)
+            if "error" in resp:
+                ok, detail = False, resp["error"]
+            else:
+                try:
+                    ok, detail = t["grader"](resp, exec_cfg)
+                except Exception as e:
+                    ok, detail = False, f"grader exception: {type(e).__name__}: {e}"
+
+            if ok is None:
+                skipped += 1
+                mark = "SKIP"
+                status = "skipped"
+            elif ok:
+                passed += 1
+                mark = "PASS"
+                status = "pass"
+            else:
+                failed += 1
+                mark = "FAIL"
+                status = "fail"
+
+            print(
+                f"  [{mark}] {t['id']:22s} ({t['cat']:12s}) {resp.get('elapsed_s', 0):6.2f}s "
+                f"c={resp.get('completion_tokens', 0):4d} ({resp.get('tok_s', 0):5.1f} t/s) "
+                f"fin={resp.get('finish')} | {detail[:85]}",
+                flush=True,
+            )
+            results[t["id"]] = {
+                "cat": t["cat"],
+                "status": status,
+                "pass": ok,
+                "detail": detail,
+                "elapsed_s": resp.get("elapsed_s"),
+                "prompt_tokens": resp.get("prompt_tokens"),
+                "completion_tokens": resp.get("completion_tokens"),
+                "tok_s": resp.get("tok_s"),
+                "finish": resp.get("finish"),
+                "content": resp.get("content", ""),
+                "tool_calls": resp.get("tool_calls", []),
+            }
+    finally:
+        sampler.stop()
+
+    vram_peak = sampler.peak_gib
+    vram_after = sampler.after_gib
+    if require_vram:
+        if vram_peak is None:
+            raise SystemExit("VRAM unreadable; cannot verify --max-vram-gib ceiling")
+        if vram_peak > max_vram_gib:
+            raise SystemExit(
+                f"VRAM peak exceeded ({sampler.card_name}): {vram_peak:.3f} GiB > {max_vram_gib:.3f} GiB"
+            )
+
+    graded = passed + failed
+    non_long = [v for k, v in results.items() if not k.startswith("long_") and v.get("status") != "skipped"]
+    nl_s = sum(v.get("elapsed_s") or 0.0 for v in non_long)
+    nl_tok = sum(v.get("completion_tokens") or 0 for v in non_long)
     nl_tps = round(nl_tok / nl_s, 1) if nl_s > 0 else 0.0
-    vram_delta = round(vram_peak - vram_before, 3) if vram_before > 0 else 0.0
+    vram_delta = (
+        round(vram_peak - vram_before, 3)
+        if (vram_peak is not None and vram_before is not None)
+        else None
+    )
     print(
-        f">>> SCORE: {passed}/{total} ({passed / max(total, 1) * 100:.1f}%) | "
-        f"non_long={nl_s:.1f}s ({nl_tps} t/s) | vram_peak={vram_peak} GiB"
-        + (f" (delta={vram_delta} GiB)" if vram_before > 0 else ""),
+        f">>> SCORE: {passed}/{graded} graded ({passed / max(graded, 1) * 100:.1f}%, {skipped} skipped) | "
+        f"non_long={nl_s:.1f}s ({nl_tps} t/s) | gpu={sampler.card_name} "
+        f"vram_peak={vram_peak} GiB vram_after={vram_after} GiB"
+        + (f" (delta={vram_delta} GiB)" if vram_delta is not None else ""),
         flush=True,
     )
     return {
         "url": url,
         "model_id": model_id,
+        "exec_mode": exec_cfg.mode,
+        "gpu_card": sampler.card_name,
         "vram_before_gib": vram_before,
         "vram_ready_gib": vram_ready,
         "vram_peak_gib": vram_peak,
+        "vram_after_gib": vram_after,
         "vram_delta_gib": vram_delta,
+        "vram_samples": sampler.samples,
         "passed": passed,
-        "total": total,
+        "failed": failed,
+        "skipped": skipped,
+        "total": len(results),
         "non_long_s": round(nl_s, 1),
         "non_long_tok_s": nl_tps,
         "tasks": results,
@@ -1002,11 +1326,29 @@ def run_eval(url: str, model_id: str, tasks: list[dict], only_ids: set[str] | No
 
 def main():
     ap = argparse.ArgumentParser(description="18-task automated quality benchmark")
-    ap.add_argument("--selftest", action="store_true", help="Verify all 18 graders without a GPU")
+    ap.add_argument("--selftest", action="store_true", help="Verify all 18 graders (positive + negative) without a GPU")
     ap.add_argument("--url", help="Base URL of an already-running server (e.g. http://127.0.0.1:8071)")
     ap.add_argument("--preset", help="Preset name to launch via ./run.sh (e.g. muse-i6r-256k, muse-i4r-256k)")
     ap.add_argument("--model", help="Model ID (auto-detected from /v1/models if omitted)")
     ap.add_argument("--tasks", nargs="+", help="Optional subset of task IDs to run")
+    ap.add_argument(
+        "--exec-mode",
+        choices=("skip", "docker", "unsafe-host"),
+        default="skip",
+        help="How to grade LLM-generated Python tasks (default: skip; recommended opt-in: docker)",
+    )
+    ap.add_argument(
+        "--exec-image",
+        default="python:3.12-slim",
+        help="Local Docker image for --exec-mode docker (default: python:3.12-slim)",
+    )
+    ap.add_argument(
+        "--i-understand-unsafe-host-exec",
+        action="store_true",
+        help="Required confirmation flag when explicitly requesting --exec-mode unsafe-host",
+    )
+    ap.add_argument("--gpu-card", default=None, help="Target DRM card (e.g. card1; defaults to GPU_CARD / ROCR_VISIBLE_DEVICES)")
+    ap.add_argument("--max-vram-gib", type=float, default=0.0, help="Optional hard ceiling on continuous sysfs VRAM peak (GiB)")
     ap.add_argument("--no-effort", action="store_true", help="Omit reasoning_effort from chat requests")
     ap.add_argument("--effort", help="Override reasoning_effort for all tasks (e.g. low, medium)")
     ap.add_argument("--max-tokens-floor", type=int, default=0, help="Raise max_tokens floor for all tasks")
@@ -1020,20 +1362,40 @@ def main():
     if bool(args.url) == bool(args.preset):
         ap.error("Specify exactly one of --url or --preset (or use --selftest)")
 
+    if args.exec_mode == "unsafe-host" and not args.i_understand_unsafe_host_exec:
+        ap.error("--exec-mode unsafe-host runs untrusted LLM code on the host; also pass --i-understand-unsafe-host-exec or use --exec-mode docker")
+    if args.exec_mode == "unsafe-host":
+        print(
+            "WARNING: --exec-mode unsafe-host executes LLM-generated Python directly on this host (not a security sandbox).",
+            file=sys.stderr, flush=True,
+        )
+
     all_tasks = build_tasks(ROOT / "radiance" / "docs")
     if args.max_tokens_floor > 0:
         for t in all_tasks:
             t["max_tokens"] = max(t["max_tokens"], args.max_tokens_floor)
-    only = set(args.tasks) if args.tasks else None
+    try:
+        selected = resolve_selected_tasks(all_tasks, args.tasks)
+    except ValueError as e:
+        ap.error(str(e))
+
+    exec_cfg = CodeExecConfig(
+        mode=args.exec_mode,
+        docker_image=args.exec_image,
+        unsafe_acknowledged=args.i_understand_unsafe_host_exec,
+    )
 
     if args.url:
         url = args.url.rstrip("/")
         model_id = args.model or detect_model_id(url)
-        res = run_eval(url, model_id, all_tasks, only, not args.no_effort, args.effort, 0.0)
+        res = run_eval(
+            url, model_id, selected, not args.no_effort, args.effort,
+            None, exec_cfg, args.gpu_card, args.max_vram_gib,
+        )
     else:
         port = parse_preset_port(args.preset)
         url = f"http://127.0.0.1:{port}"
-        vram_before = read_vram_gib()
+        vram_before = read_vram_gib(card_spec=args.gpu_card, require=(args.max_vram_gib > 0))
         env = os.environ.copy()
         env["CHECK"] = "0"
         if env.get("USE_DOCKER", "0") != "1":
@@ -1041,7 +1403,10 @@ def main():
         subprocess.run([str(ROOT / "run.sh"), args.preset], cwd=ROOT, env=env, check=True)
         try:
             model_id = args.model or detect_model_id(url)
-            res = run_eval(url, model_id, all_tasks, only, not args.no_effort, args.effort, vram_before)
+            res = run_eval(
+                url, model_id, selected, not args.no_effort, args.effort,
+                vram_before, exec_cfg, args.gpu_card, args.max_vram_gib,
+            )
         finally:
             subprocess.run([str(ROOT / "run.sh"), "stop"], cwd=ROOT, env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

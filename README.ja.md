@@ -105,7 +105,7 @@ R9700 `gfx1201`・16 GB ハード上限下で、`max-num-batched-tokens: 1024`, 
 
 #### 8K 長文の確率分布忠実度
 
-未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、3 文書・14,993 ポジション（日本語 3K / C++ 3K / 混合 7K = スライディング窓 2,048 の 3.5 倍）で評価しました。
+未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、`kld-top=256`（上位 256 トークンと残余一括による KL 下限、`radiance/docs/TOOLS.md` 参照）で 3 文書・14,993 ポジション（日本語 3K / C++ 3K / 混合 7K = スライディング窓 2,048 の 3.5 倍）を評価しました。
 
 | 構成 | Radiance 使用 VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 一致率 ↑ | PPL (基準 `4.9252`) |
 |---|---:|---:|---:|---:|---:|
@@ -133,9 +133,10 @@ R9700 `gfx1201`・16 GB ハード上限下で、`max-num-batched-tokens: 1024`, 
 Muse Glimmer 1.5 30B を使う場合、Hugging Face から `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad`（`16.17 GiB`）を取得して配置します。未量子化（BF16）モデルから自作する手順は [`model-release/README.md`](model-release/README.md) と `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` に記載しています。
 
 ```bash
+SUMS="$PWD/model-release/SHA256SUMS"
 mkdir -p ~/.local/share/radiance/rad/muse-glimmer-1.5
 # muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad を配置（または MODEL_PATH=/path/to/file.rad で指定）
-sha256sum -c model-release/SHA256SUMS
+(cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
 ```
 
 ### 2. 標準のネイティブ ROCm 実行
@@ -154,8 +155,10 @@ sha256sum -c model-release/SHA256SUMS
 # GPU_TARGETS=gfx1200 ./tools/build.sh configure
 # GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
 
-# 単体・GPU テスト
+# 単体・ランタイム CTest（14 項目）+ 変更カーネル向け r4d_selftest GPU テスト
 ./tools/test.sh
+# 全カーネル対象の r4d_selftest（約 15 分）まで実行する場合:
+# ./tools/test.sh --full-gpu
 
 # OpenAI 互換サーバーを起動（http://127.0.0.1:8071/v1）
 ./run.sh muse-i4r-256k          # デスクトップ併用向け 16 GB 余裕枠（Radiance 12.83 GiB）
@@ -177,6 +180,8 @@ sha256sum -c model-release/SHA256SUMS
 ### 3. オプションの Docker 実行
 
 #### 方法 A: ROCm 開発イメージで `USE_DOCKER=1` を使う
+
+ネイティブ実行は `radiance/build-hip`、`USE_DOCKER=1` は `radiance/build-hip-docker` へ別々にビルドするため、切替時に CMake パスが衝突しません。
 
 ```bash
 USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
@@ -214,14 +219,17 @@ python3 tools/bench_16gb.py vram
 python3 tools/bench_16gb.py speed
 python3 tools/bench_16gb.py vision              # 24/32 GB GPU では --compare-vram で VRAM 比較も可
 
-# 2) 自動採点 18 問ベンチマーク（数学・Python実実行・SQL/JSON・Tool Calling・日本語・4K/32K/120K）
-python3 tools/bench_quality.py --selftest       # GPU なしで全 18 採点器を自己検証
-python3 tools/bench_quality.py --preset muse-i6r-256k --out quality_16gb_i6r.json
-python3 tools/bench_quality.py --preset muse-i4r-256k --out quality_16gb_i4r.json
-# 起動済みの OpenAI 互換サーバーに対して実行する場合:
+# 2) 自動採点 18 問ベンチマーク（数学・Python実行・SQL/JSON・Tool Calling・日本語・4K/32K/120K）
+#    生成 Python コードの実行は既定で無効（--exec-mode skip）です。
+#    コーディング 4 問を採点する場合は隔離コンテナ（--exec-mode docker）を明示指定します。
+python3 tools/bench_quality.py --selftest         # GPU なしで正答・誤答・安全検査を自己検証
+python3 tools/bench_quality.py --preset muse-i6r-256k --exec-mode docker --exec-image python:3.12-slim --out quality_16gb_i6r.json
+python3 tools/bench_quality.py --preset muse-i4r-256k --exec-mode docker --exec-image python:3.12-slim --out quality_16gb_i4r.json
+# 起動済みの OpenAI 互換サーバーに対して実行する場合（既定はコード実行 4 問をスキップ）:
 # python3 tools/bench_quality.py --url http://127.0.0.1:8071
 
-# 3) 8K 長文 KL ダイバージェンス（未量子化 BF16 比較）
+# 3) 8K 長文 KL ダイバージェンス（未量子化 BF16 比較、既定 --kld-top 256 は KL 下限、--corpus で入力固定可）
+python3 tools/bench_kld.py --selftest             # kld.json とコーパス記録のオフライン検証
 python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k --layer-offload
 python3 tools/bench_kld.py eval --ref-dir ./kld_ref_8k --kv bf16 i6r i4r --out kld8k_summary.json
 ```

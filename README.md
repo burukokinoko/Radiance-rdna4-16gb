@@ -103,9 +103,9 @@ Because Radiance streams the `int8`-quantized vision weights (`1.82 GiB`) from p
 
 ### Quality Verification
 
-#### 8K Long-Context Distribution Fidelity vs. Unquantized BF16 (14,993 Positions)
+#### 8K Long-Context Distribution Fidelity vs. Unquantized BF16 (14,993 Positions, `kld-top=256`)
 
-Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf16` KV) across 3 documents (Japanese 3K, C++ 3K, Mixed 7K — 3.5x beyond the 2,048 sliding window):
+Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf16` KV) using `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`) across 3 documents and 14,993 scored positions (Japanese 3K, C++ 3K, Mixed 7K — 3.5x beyond the 2,048 sliding window):
 
 | Configuration | Radiance VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 Match ↑ | PPL (Ref `4.9252`) |
 |---|---:|---:|---:|---:|---:|
@@ -132,9 +132,10 @@ For Muse Glimmer 1.5 30B, download `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad` 
 
 ```bash
 # Example placement (auto-discovered by ./run.sh)
+SUMS="$PWD/model-release/SHA256SUMS"
 mkdir -p ~/.local/share/radiance/rad/muse-glimmer-1.5
 # Place muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad there (or pass MODEL_PATH=/path/to/file.rad)
-sha256sum -c model-release/SHA256SUMS
+(cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
 ```
 
 ### 2. Native ROCm (Default)
@@ -153,8 +154,10 @@ sha256sum -c model-release/SHA256SUMS
 # GPU_TARGETS=gfx1200 ./tools/build.sh configure
 # GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
 
-# Run unit + GPU tests
+# Run 14 CTest suites (--no-tests=error) + focused r4d_selftest GPU kernel checks
 ./tools/test.sh
+# Run the full ~15-minute r4d_selftest GPU suite as well:
+# ./tools/test.sh --full-gpu
 
 # Start the OpenAI-compatible server on http://127.0.0.1:8071/v1
 ./run.sh muse-i4r-256k          # Desktop-friendly 16 GB preset (12.83 GiB Radiance VRAM)
@@ -177,7 +180,7 @@ Useful environment variables for `./run.sh`:
 
 #### Option A: Using a ROCm dev image with `USE_DOCKER=1`
 
-If you prefer building and running via a ROCm dev container (e.g. `rocm/dev-ubuntu-24.04` or a custom ROCm image):
+If you prefer building and running via a ROCm dev container (e.g. `rocm/dev-ubuntu-24.04` or a custom ROCm image). Native builds use `radiance/build-hip` and `USE_DOCKER=1` builds into `radiance/build-hip-docker` separately so CMake paths never collide:
 
 ```bash
 USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
@@ -216,13 +219,16 @@ python3 tools/bench_16gb.py speed
 python3 tools/bench_16gb.py vision              # add --compare-vram on >16 GB cards
 
 # 2) Automated 18-task practical quality benchmark (math, Python exec, SQL/JSON, tool calls, Japanese, 4K/32K/120K)
-python3 tools/bench_quality.py --selftest       # verifies all 18 graders without a GPU
-python3 tools/bench_quality.py --preset muse-i6r-256k --out quality_16gb_i6r.json
-python3 tools/bench_quality.py --preset muse-i4r-256k --out quality_16gb_i4r.json
-# Or target any already-running OpenAI-compatible server:
+#    LLM-generated Python execution is disabled by default (--exec-mode skip); opt into isolated Docker execution
+#    (--exec-mode docker) to grade the 4 coding tasks safely without executing untrusted code on the host.
+python3 tools/bench_quality.py --selftest         # offline positive + negative + safety grader checks
+python3 tools/bench_quality.py --preset muse-i6r-256k --exec-mode docker --exec-image python:3.12-slim --out quality_16gb_i6r.json
+python3 tools/bench_quality.py --preset muse-i4r-256k --exec-mode docker --exec-image python:3.12-slim --out quality_16gb_i4r.json
+# Or target any already-running OpenAI-compatible server (non-code tasks by default):
 # python3 tools/bench_quality.py --url http://127.0.0.1:8071
 
-# 3) 8K long-context KL divergence vs. an unquantized BF16 checkpoint
+# 3) 8K long-context KL divergence vs. unquantized BF16 (default --kld-top 256 lower bound; pass --corpus to pin input)
+python3 tools/bench_kld.py --selftest             # offline kld.json & corpus provenance check
 python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k --layer-offload
 python3 tools/bench_kld.py eval --ref-dir ./kld_ref_8k --kv bf16 i6r i4r --out kld8k_summary.json
 ```

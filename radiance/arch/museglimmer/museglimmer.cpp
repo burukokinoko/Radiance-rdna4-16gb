@@ -1303,7 +1303,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.prefetch             = (int64_t)12 << 20;
             o.src_buf              = m.taps.src;
             o.tok_embd             = m.w_tok;
-            o.head_w               = share_head ? 0 : m.w_lm_head;
+            o.head_w               = m.w_lm_head;
             o.kv_repl_ok           = true;
             o.check_embd           = true;
             o.short_block          = true;
@@ -1323,12 +1323,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     return RAD_OK;
                 };
                 o.on_wire_ctx = &sh;
-                if (!ctx->shape_probe && g.rank == 0)
-                    rad_note(b, "DFlash2 head: draft-share-head=on reuses target output.weight "
-                                "(skips 2-bit dflash.draft_head copy)");
             }
             RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));
+            if (share_head && !ctx->shape_probe && g.rank == 0) {
+                if (m.df2.w_thead)
+                    rad_note(b, "DFlash2 head: draft-share-head=on reuses target output.weight "
+                                "(skips 2-bit dflash.draft_head copy)");
+                else
+                    rad_note(b, "DFlash2 head: draft-share-head=on requested but not applicable "
+                                "(target output.weight unavailable or unsharded on TP>1); using draft_head");
+            }
             m.have_df2 = true;
         } else {
             RAD_ARCH_TRY(declare_muse_dflash(&m.df, &m.dfw, &m.kv_draft, b, nm, meta, ctx, g,

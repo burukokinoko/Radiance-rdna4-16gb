@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build Radiance for AMD RDNA4 16 GB GPUs (RX 9060 XT gfx1200 / RX 9070 & R9700 gfx1201).
-# Native ROCm is the default; set USE_DOCKER=1 to build inside a ROCm dev container instead.
+# Native ROCm is the default (radiance/build-hip); set USE_DOCKER=1 to build inside a ROCm dev
+# container into a separate directory (radiance/build-hip-docker) to avoid CMake path collisions.
 #
 # Usage:
 #   ./tools/build.sh configure
@@ -8,6 +9,7 @@
 #
 # Environment variables:
 #   ROCM_PATH      Native ROCm root (default: /opt/rocm)
+#   BUILD_DIR      Build dir name inside radiance/ (default: build-hip / build-hip-docker)
 #   GPU_TARGETS    auto | gfx1200 | gfx1201 | "gfx1200;gfx1201"
 #                  (default: auto for native, "gfx1200;gfx1201" for Docker)
 #   WITH_FFMPEG    AUTO | ON | OFF (default: AUTO for native, ON for Docker)
@@ -21,12 +23,15 @@ jobs=${JOBS:-8}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo 'JOBS must be a positive integer' >&2; exit 2; }
 use_docker=${USE_DOCKER:-0}
 if [[ $use_docker == 1 ]]; then
+    build_dir=${BUILD_DIR:-build-hip-docker}
     gpu_targets=${GPU_TARGETS:-gfx1200;gfx1201}
     with_ffmpeg=${WITH_FFMPEG:-ON}
 else
+    build_dir=${BUILD_DIR:-build-hip}
     gpu_targets=${GPU_TARGETS:-auto}
     with_ffmpeg=${WITH_FFMPEG:-AUTO}
 fi
+[[ $build_dir =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid BUILD_DIR: $build_dir" >&2; exit 2; }
 image=${DOCKER_IMAGE:-rocm/dev-ubuntu-24.04}
 
 sensor=
@@ -65,7 +70,7 @@ if [[ $use_docker != 1 ]]; then
     fi
 
     if [[ ${1:-} == configure ]]; then
-        exec cmake -S radiance -B radiance/build-hip "${cmake_args[@]}" \
+        exec cmake -S radiance -B "radiance/$build_dir" "${cmake_args[@]}" \
             "-DCMAKE_HIP_COMPILER=$hip_clang" \
             "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$rocm" \
             "-DCMAKE_HIP_FLAGS=--rocm-path=$rocm" \
@@ -76,7 +81,7 @@ if [[ $use_docker != 1 ]]; then
         set -- "${default_targets[@]}"
     fi
 
-    cmake --build radiance/build-hip -j"$jobs" "$@" &
+    cmake --build "radiance/$build_dir" -j"$jobs" "$@" &
     pid=$!
     trap 'kill "$pid" >/dev/null 2>&1 || true' EXIT
     max=0
@@ -106,24 +111,25 @@ fi
 
 if [[ ${1:-} == configure ]]; then
     cmd=(bash -ec '
+        bdir=$1; shift
         if [ -x "$ROCM_PATH/lib/llvm/bin/clang++" ]; then
             hip_clang="$ROCM_PATH/lib/llvm/bin/clang++"
         else
             hip_clang="$ROCM_PATH/llvm/bin/clang++"
         fi
-        exec cmake -S . -B build-hip "$@" \
+        exec cmake -S . -B "$bdir" "$@" \
             "-DCMAKE_HIP_COMPILER=$hip_clang" \
             "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCM_PATH" \
             "-DCMAKE_HIP_FLAGS=--rocm-path=$ROCM_PATH" \
-            "-DCMAKE_LIBRARY_PATH=$ROCM_PATH" "-DCMAKE_PREFIX_PATH=$ROCM_PATH"' _ "${cmake_args[@]}")
+            "-DCMAKE_LIBRARY_PATH=$ROCM_PATH" "-DCMAKE_PREFIX_PATH=$ROCM_PATH"' _ "$build_dir" "${cmake_args[@]}")
 else
     if (( $# == 0 )); then
         set -- "${default_targets[@]}"
     fi
-    cmd=(cmake --build build-hip -j"$jobs" "$@")
+    cmd=(cmake --build "$build_dir" -j"$jobs" "$@")
 fi
 
-log="$PWD/build-hip.log"
+log="$PWD/${build_dir}.log"
 id=$(docker run -d --init --network none --user "$(id -u):$(id -g)" \
     -v "$PWD/radiance:/work/radiance" -w /work/radiance "$image" "${cmd[@]}")
 trap 'docker rm -f "$id" >/dev/null 2>&1 || true' EXIT

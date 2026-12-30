@@ -50,9 +50,9 @@ One `.rad` file serves both **16 GB GPUs** (`draft-share-head: "on"`, `vision-to
 
 All evaluations were run on an **AMD Radeon AI PRO R9700 (`gfx1201`)**, using `--gpu-memory-mib` (`14848` / `14336 MiB`) to enforce hard 16 GB VRAM caps for the 16 GB presets.
 
-### 1. 8K Long-Context Distribution Fidelity (14,993 Positions vs. Unquantized BF16)
+### 1. 8K Long-Context Distribution Fidelity (14,993 Positions vs. Unquantized BF16, `kld-top=256`)
 
-Evaluated across 3 documents (Japanese 3K `4,405` tok, C++ 3K `3,456` tok, Mixed 7K `7,132` tok — 3.5x beyond the 2,048 sliding window so all 13 full-attention layers exercise KV cache quantization directly):
+Evaluated with `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`) across 3 documents and 14,993 scored positions (Japanese 3K `4,405` tok, C++ 3K `3,456` tok, Mixed 7K `7,132` tok — 3.5x beyond the 2,048 sliding window so all 13 full-attention layers exercise KV cache quantization directly):
 
 | Configuration | Radiance VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 Match ↑ | PPL (Ref `4.9252`) |
 |---|---:|---:|---:|---:|---:|

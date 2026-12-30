@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Static validation without requiring a GPU or model file.
+# Static validation and offline regression tests without requiring a GPU or model file.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -7,9 +7,33 @@ for script in run.sh tools/*.sh; do
     bash -n "$script"
 done
 ./run.sh help >/dev/null
+python3 tools/vram_monitor.py
 python3 tools/bench_quality.py --selftest
+python3 tools/bench_kld.py --selftest
 python3 tools/bench_16gb.py --help >/dev/null
-python3 tools/bench_kld.py --help >/dev/null
+
+# Verify run.sh refuses invalid / stale PIDs (0, 1, reused/wrong exe) without signalling anything
+# and without touching any real Docker container.
+tmp_run=$(mktemp -d)
+trap 'rm -rf "$tmp_run"' EXIT
+mkdir -p "$tmp_run/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp_run/bin/docker"
+chmod +x "$tmp_run/bin/docker"
+printf '0\t12345\t/bin/true\n' >"$tmp_run/server.state"
+if PATH="$tmp_run/bin:$PATH" RUN_DIR="$tmp_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop unexpectedly succeeded on PID 0" >&2
+    exit 1
+fi
+printf '1\t1\t/sbin/init\n' >"$tmp_run/server.state"
+if PATH="$tmp_run/bin:$PATH" RUN_DIR="$tmp_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop unexpectedly succeeded on PID 1" >&2
+    exit 1
+fi
+printf '%s\t0\t/nonexistent/radiance\n' "$$" >"$tmp_run/server.state"
+if PATH="$tmp_run/bin:$PATH" RUN_DIR="$tmp_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop unexpectedly succeeded on mismatched exe/ticks" >&2
+    exit 1
+fi
 
 python3 - <<'PY'
 from pathlib import Path
@@ -42,5 +66,5 @@ for path in configs:
             raise SystemExit(f"{path}: 16 GB presets must use i4r or i6r KV cache ({mid})")
         if "media-cache-mib" in m:
             raise SystemExit(f"{path}: unsupported key media-cache-mib in upstream v2.12.1 ({mid})")
-print(f"OK: Bash, Python, {len(configs)} 16GB YAML configs")
+print(f"OK: Bash, Python, PID guard, {len(configs)} 16GB YAML configs")
 PY
