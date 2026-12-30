@@ -497,7 +497,10 @@ printf '%s\n' "$id" >"$tmp_cid"
 mv -f "$tmp_cid" "$cid_file"
 
 for ((i=0; i<startup_timeout; ++i)); do
-    state=$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null || true)
+    if ! state=$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null); then
+        sleep 1
+        continue
+    fi
     if [[ $state == false ]]; then
         docker logs --tail 45 "$id" >&2 || true
         if docker rm "$id" >/dev/null 2>&1 || docker_cid_absent "$id"; then
