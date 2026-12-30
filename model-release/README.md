@@ -21,7 +21,7 @@ tags:
 
 # Muse Glimmer 1.5 30B — Calibrated IQ4R-S-V4 + 5-bit `lm_head` + DFlash2 (`.rad`)
 
-> **AI-Assisted Development Notice**: The quantization recipe, calibration workflow, engine optimizations, evaluation scripts, and model card for this release were developed with AI coding assistance and verified experimentally on AMD RDNA4 hardware.
+> **AI-Assisted Development Notice**: The quantization recipe, calibration workflow, engine optimizations, evaluation scripts, and model card for this release were primarily developed using AI coding agents without a comprehensive manual human code audit, and verified through automated tests, benchmarks, and practical testing on AMD RDNA4 hardware.
 
 This repository distributes a single calibrated **Radiance (`.rad`)** container of **Muse Glimmer 1.5 30B** with its **DFlash2** speculative drafter (`Muse-Glimmer-1.5-30B-assistant`) and **int8 vision tower**, specifically tuned to run at **up to 256K–512K context on 16 GB AMD RDNA4 GPUs** (`RX 9060 XT` / `RX 9070` / `RX 9070 XT`) as well as 32 GB RDNA4 GPUs (`Radeon AI PRO R9700`) while keeping output degradation minimal compared to the unquantized BF16 model across our 8K KLD and 18-task benchmarks.
 

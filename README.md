@@ -5,7 +5,7 @@
 A fork of **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.12.1`** (`60883f884313`) focused on running large LLMs and VLMs comfortably on **16 GB AMD RDNA4 GPUs** (`RX 9060 XT` `gfx1200` / `RX 9070` & `RX 9070 XT` `gfx1201`) while keeping output degradation minimal.
 
 > **AI-Assisted Development Notice**  
-> Portions of the HIP/C++ kernel and runtime optimizations, quantization recipes, scripts, benchmark harnesses, and documentation in this repository were developed with **AI coding assistance**, and then reviewed, tested, and verified on real AMD RDNA4 hardware by the maintainer.
+> The HIP/C++ kernel and runtime optimizations, quantization recipes, scripts, benchmark harnesses, and documentation in this repository were primarily developed using **AI coding agents**. They have not undergone a comprehensive manual human code audit; verification relies on automated test suites, benchmarks, and practical testing on AMD RDNA4 hardware.
 
 ## Scope & Supported Models
 

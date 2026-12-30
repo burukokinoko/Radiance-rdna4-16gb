@@ -7,10 +7,11 @@ This repository is distributed under the Apache License, Version 2.0 (see LICENS
 AI-Assisted Development Notice
 ================================================================================
 
-Portions of the code optimizations, HIP/C++ patches, conversion recipe,
-automation scripts, benchmarks, and documentation in this repository were
-created with AI coding assistance and reviewed and verified on AMD RDNA4
-hardware by the maintainer.
+The code optimizations, HIP/C++ patches, conversion recipe, automation scripts,
+benchmarks, and documentation in this repository were primarily created using
+AI coding agents. They have not undergone a comprehensive manual human code
+audit; verification relies on automated tests, benchmarks, and practical testing
+on AMD RDNA4 hardware.
 
 ================================================================================
 Upstream Software Attribution
