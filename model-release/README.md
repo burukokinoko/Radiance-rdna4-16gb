@@ -25,7 +25,7 @@ tags:
 
 This repository distributes a single calibrated **Radiance (`.rad`)** container of **Muse Glimmer 1.5 30B** with its **DFlash2** speculative drafter (`Muse-Glimmer-1.5-30B-assistant`) and **int8 vision tower**, specifically tuned to run at **up to 256K–512K context on 16 GB AMD RDNA4 GPUs** (`RX 9060 XT` / `RX 9070` / `RX 9070 XT`) as well as 32 GB RDNA4 GPUs (`Radeon AI PRO R9700`) while keeping output degradation minimal compared to the unquantized BF16 model across our 8K KLD and 18-task benchmarks.
 
-- **Engine repository**: `radiance-16gb` (a 16 GB AMD RDNA4-focused fork of [`StillDeadcode/radiance v2.12.1`](https://codeberg.org/StillDeadcode/radiance) with `i6r`/`i4r` rotated KV cache and 16 GB VRAM optimizations).
+- **Engine repository**: [`radiance-16gb` (`burukokinoko/Radiance-rdna4-16gb`)](https://github.com/burukokinoko/Radiance-rdna4-16gb) (a 16 GB AMD RDNA4-focused fork of [`StillDeadcode/radiance v2.12.1`](https://codeberg.org/StillDeadcode/radiance) with `i6r`/`i4r` rotated KV cache and 16 GB VRAM optimizations).
 - **Base models**:
   - Trunk & Vision Tower: [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0 + Meta `USAGE_POLICY.md`)
   - DFlash2 Drafter: [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) (Apache-2.0 + Meta `USAGE_POLICY.md`)
@@ -95,16 +95,22 @@ Image input TTFT with `vision-tower-placement: ram` (`int8` vision weights `1.82
 
 ## Usage
 
-Requires **`radiance-16gb`** (or a Radiance build containing the Muse Glimmer 1.5 `i6r`/`i4r` KV kernels and `draft-share-head` option):
+Requires **[`radiance-16gb` (`burukokinoko/Radiance-rdna4-16gb`)](https://github.com/burukokinoko/Radiance-rdna4-16gb)** (or a Radiance build containing the Muse Glimmer 1.5 `i6r`/`i4r` KV kernels and `draft-share-head` option):
 
 ```bash
+# Download the .rad model and SHA256SUMS into the default auto-discovery directory
+uvx --from huggingface_hub hf download \
+  kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb \
+  muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad SHA256SUMS \
+  --local-dir ~/.local/share/radiance/rad/muse-glimmer-1.5
+
 # Verify checksum
-sha256sum -c SHA256SUMS
+(cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c SHA256SUMS)
 
 # Launch with radiance-16gb (native ROCm)
-MODEL_PATH=/path/to/muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad ./run.sh muse-i4r-256k
+./run.sh muse-i4r-256k
 # Or near-BF16 accuracy 256K i6r preset:
-MODEL_PATH=/path/to/muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad ./run.sh muse-i6r-256k
+./run.sh muse-i6r-256k
 ```
 
 ## Reproducing From Unquantized Weights

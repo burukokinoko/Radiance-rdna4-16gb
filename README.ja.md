@@ -130,12 +130,15 @@ R9700 `gfx1201`・16 GB ハード上限下で、`max-num-batched-tokens: 1024`, 
 
 ### 1. 量子化済み `.rad` モデルの配置
 
-Muse Glimmer 1.5 30B を使う場合、Hugging Face から `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad`（`16.17 GiB`）を取得して配置します。未量子化（BF16）モデルから自作する手順は [`model-release/README.md`](model-release/README.md) と `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` に記載しています。
+Muse Glimmer 1.5 30B を使う場合、Hugging Face（[`kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb`](https://huggingface.co/kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb)）から `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad`（`16.17 GiB`）を取得して配置します。未量子化（BF16）モデルから自作する手順は [`model-release/README.md`](model-release/README.md) と `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` に記載しています。
 
 ```bash
+# 既定の自動探索先へ取得（別パスに置く場合は MODEL_PATH=/path/to/file.rad を指定）
 SUMS="$PWD/model-release/SHA256SUMS"
-mkdir -p ~/.local/share/radiance/rad/muse-glimmer-1.5
-# muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad を配置（または MODEL_PATH=/path/to/file.rad で指定）
+uvx --from huggingface_hub hf download \
+  kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb \
+  muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad \
+  --local-dir ~/.local/share/radiance/rad/muse-glimmer-1.5
 (cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
 ```
 

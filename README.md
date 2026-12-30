@@ -128,13 +128,15 @@ Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf1
 
 ### 1. Download a Quantized `.rad` Model
 
-For Muse Glimmer 1.5 30B, download `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad` (`16.17 GiB`) from Hugging Face (or convert it yourself with `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` — see [`model-release/README.md`](model-release/README.md)):
+For Muse Glimmer 1.5 30B, download `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad` (`16.17 GiB`) from Hugging Face ([`kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb`](https://huggingface.co/kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb)) — or convert it yourself with `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` (see [`model-release/README.md`](model-release/README.md)):
 
 ```bash
-# Example placement (auto-discovered by ./run.sh)
+# Download into the default auto-discovery path (or pass MODEL_PATH=/path/to/file.rad)
 SUMS="$PWD/model-release/SHA256SUMS"
-mkdir -p ~/.local/share/radiance/rad/muse-glimmer-1.5
-# Place muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad there (or pass MODEL_PATH=/path/to/file.rad)
+uvx --from huggingface_hub hf download \
+  kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb \
+  muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad \
+  --local-dir ~/.local/share/radiance/rad/muse-glimmer-1.5
 (cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
 ```
 
