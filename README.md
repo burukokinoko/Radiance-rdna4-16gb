@@ -28,8 +28,8 @@ A fork of **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
   - Automated 18-task benchmark (math/logic, real Python execution, SQLite3/JSON, OpenAI tool calling, Japanese translation, 4K/32K/120K multi-needle): **18/18 (100%)** on the first pass for both **`muse-i6r-256k`** (`13.23 GiB`) and **`muse-i4r-256k`** (`12.81 GiB`).
 - **Native ROCm by default, Docker optional**: Build, test, and serve directly on native Linux ROCm (`/opt/rocm`), or opt into Docker with `USE_DOCKER=1` / `radiance/Dockerfile`.
 
-> **Hardware Verification Note**  
-> All VRAM, speed, and quality measurements below were collected on an **AMD Radeon AI PRO R9700 (32 GB, `gfx1201`)** using Radiance's `--gpu-memory-mib` hard cap (`14336` / `14848` / `15360 MiB`) and live `sysfs` VRAM ceiling assertions (`MAX_VRAM_GIB`). Real-hardware reports on **RX 9060 XT 16 GB (`gfx1200`)** and **RX 9070 / 9070 XT (`gfx1201`)** are very welcome!
+> **Verification Environment Note**  
+> Runtime checks and all VRAM, speed, and quality measurements below have been verified only on **Ubuntu 24.04 LTS** with an **AMD Radeon AI PRO R9700 (32 GB, `gfx1201`)**, using Radiance's `--gpu-memory-mib` hard cap (`14336` / `14848` / `15360 MiB`) and live `sysfs` VRAM ceiling assertions (`MAX_VRAM_GIB`). Real-hardware reports on **RX 9060 XT 16 GB (`gfx1200`)**, **RX 9070 / 9070 XT (`gfx1201`)**, and other Linux distributions are very welcome!
 
 ---
 
@@ -142,7 +142,7 @@ uvx --from huggingface_hub hf download \
 
 ### 2. Native ROCm (Default)
 
-**Prerequisites**: Linux with AMD ROCm (RDNA4 support, e.g., ROCm 6.4+ / 7.x), `cmake >= 3.21`, `ninja`, `gcc`/`g++` (C++20), `python3` + `pyyaml`, and optional FFmpeg dev headers (`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`) for image/video inputs.
+**Prerequisites**: Linux with AMD ROCm (verified only on **Ubuntu 24.04 LTS**; RDNA4 support, e.g., ROCm 6.4+ / 7.x), `cmake >= 3.21`, `ninja`, `gcc`/`g++` (C++20), `python3` + `pyyaml`, and optional FFmpeg dev headers (`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`) for image/video inputs.
 
 ```bash
 # Static check of scripts and configs

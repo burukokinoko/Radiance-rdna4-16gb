@@ -48,7 +48,7 @@ One `.rad` file serves both **16 GB GPUs** (`draft-share-head: "on"`, `vision-to
 
 ## Quality Benchmarks (vs. Unquantized 56 GB BF16)
 
-All evaluations were run on an **AMD Radeon AI PRO R9700 (`gfx1201`)**, using `--gpu-memory-mib` (`14848` / `14336 MiB`) to enforce hard 16 GB VRAM caps for the 16 GB presets.
+All evaluations and runtime checks were verified only on **Ubuntu 24.04 LTS** with an **AMD Radeon AI PRO R9700 (`gfx1201`)**, using `--gpu-memory-mib` (`14848` / `14336 MiB`) to enforce hard 16 GB VRAM caps for the 16 GB presets.
 
 ### 1. 8K Long-Context Distribution Fidelity (14,993 Scored Positions vs. Unquantized BF16, `kld-top=256`)
 

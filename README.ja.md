@@ -28,8 +28,8 @@
   - 自動採点 18 問ベンチマーク（数学/論理・Python 実実行・SQLite3/JSON・Tool Calling・日本語翻訳・4K/32K/120K マルチニードル）: `muse-i6r-256k`（`13.23 GiB`）・`muse-i4r-256k`（`12.81 GiB`）ともに初回 18/18（100%）を達成しました。
 - ネイティブ ROCm 標準 + Docker オプション: Linux ネイティブ ROCm（`/opt/rocm`）でそのままビルド・起動でき、必要に応じて `USE_DOCKER=1` や `radiance/Dockerfile` によるコンテナ実行も選べます。
 
-> **実機検証に関する注記**  
-> 本 README の VRAM・速度・品質の実測値は、AMD Radeon AI PRO R9700（32 GB, `gfx1201`）上で Radiance の `--gpu-memory-mib` ハード上限（`14336` / `14848` / `15360 MiB`）と `sysfs` VRAM 上限アサーション（`MAX_VRAM_GIB`）を課して測定したものです。RX 9060 XT 16 GB（`gfx1200`）や RX 9070 / 9070 XT（`gfx1201`）実機での動作確認報告も歓迎します。
+> **検証環境に関する注記**  
+> 本リポジトリの動作確認および VRAM・速度・品質の実測は **Ubuntu 24.04 LTS** 環境でのみ実施しています。GPU は AMD Radeon AI PRO R9700（32 GB, `gfx1201`）上で Radiance の `--gpu-memory-mib` ハード上限（`14336` / `14848` / `15360 MiB`）と `sysfs` VRAM 上限アサーション（`MAX_VRAM_GIB`）を課して測定したものです。RX 9060 XT 16 GB（`gfx1200`）・RX 9070 / 9070 XT（`gfx1201`）実機や他ディストリビューションでの動作確認報告も歓迎します。
 
 ---
 
@@ -144,7 +144,7 @@ uvx --from huggingface_hub hf download \
 
 ### 2. 標準のネイティブ ROCm 実行
 
-前提環境は RDNA4 対応 ROCm（例: ROCm 6.4+ / 7.x）導入済み Linux、`cmake >= 3.21`、`ninja`、`gcc`/`g++`（C++20）、`python3` + `pyyaml` です。画像・動画 Vision を使う場合は FFmpeg 開発ヘッダ（`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`）を導入してください。
+前提環境は RDNA4 対応 ROCm（例: ROCm 6.4+ / 7.x）導入済み Linux（動作確認済みは **Ubuntu 24.04 LTS** のみ）、`cmake >= 3.21`、`ninja`、`gcc`/`g++`（C++20）、`python3` + `pyyaml` です。画像・動画 Vision を使う場合は FFmpeg 開発ヘッダ（`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`）を導入してください。
 
 ```bash
 # スクリプト・YAML 設定の静的チェック
