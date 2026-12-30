@@ -151,7 +151,50 @@ if PATH="$tmp_run/dk_stoperr_bin:$PATH" USE_DOCKER=1 RUN_DIR="$tmp_run/dk_run" .
 fi
 [[ -f $tmp_run/dk_run/container.id ]] || { echo "FAIL: run.sh stop deleted container.id when removal unconfirmed" >&2; exit 1; }
 
-# 5c) smoke.sh must exit non-zero when smoke.py succeeds but run.sh stop fails.
+# 5c) Truncated 12-hex CID in container.id must be rejected on logs/stop/start without modifying container.id.
+mkdir -m 700 "$tmp_run/dk_short_run"
+printf '0123456789ab\n' >"$tmp_run/dk_short_run/container.id"
+if PATH="$tmp_run/dk_stoperr_bin:$PATH" USE_DOCKER=1 RUN_DIR="$tmp_run/dk_short_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop accepted truncated 12-hex container.id" >&2; exit 1
+fi
+[[ $(<"$tmp_run/dk_short_run/container.id") == "0123456789ab" ]] || { echo "FAIL: run.sh stop altered truncated container.id" >&2; exit 1; }
+if PATH="$tmp_run/dk_stoperr_bin:$PATH" USE_DOCKER=1 RUN_DIR="$tmp_run/dk_short_run" ./run.sh logs >/dev/null 2>&1; then
+    echo "FAIL: run.sh logs accepted truncated 12-hex container.id" >&2; exit 1
+fi
+[[ $(<"$tmp_run/dk_short_run/container.id") == "0123456789ab" ]] || { echo "FAIL: run.sh logs altered truncated container.id" >&2; exit 1; }
+
+# 5d) Docker startup must NOT report READY when docker inspect fails even if /health returns 200;
+#     if cleanup is also unconfirmed, container.id must be preserved and exit non-zero.
+mkdir -p "$tmp_run/dk_start_bin" "$mock_repo/radiance/build-hip-docker/bin" "$mock_repo/radiance/build-hip-docker/radiance_home"
+cp "$mock_repo/radiance/build-hip/bin/radiance" "$mock_repo/radiance/build-hip-docker/bin/radiance"
+cp "$tmp_run/mock_bin/curl" "$tmp_run/dk_start_bin/curl"
+cp "$tmp_run/mock_bin/ss" "$tmp_run/dk_start_bin/ss"
+cp run.sh "$mock_repo/run.sh"
+chmod +x "$mock_repo/run.sh"
+cat >"$tmp_run/dk_start_bin/docker" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == run ]]; then
+    echo "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    exit 0
+fi
+echo "Docker inspect/rm communication error" >&2
+exit 1
+SH
+chmod +x "$tmp_run/dk_start_bin/docker"
+mkdir -m 700 "$tmp_run/dk_start_run"
+if PATH="$tmp_run/dk_start_bin:$PATH" USE_DOCKER=1 STARTUP_TIMEOUT_S=1 RUN_DIR="$tmp_run/dk_start_run" \
+    MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null 2>&1; then
+    echo "FAIL: run.sh reported READY despite docker inspect error" >&2; exit 1
+fi
+[[ -f $tmp_run/dk_start_run/container.id ]] || { echo "FAIL: run.sh deleted container.id when startup cleanup unconfirmed" >&2; exit 1; }
+# Also verify start refuses to overwrite truncated 12-hex container.id.
+if PATH="$tmp_run/dk_start_bin:$PATH" USE_DOCKER=1 STARTUP_TIMEOUT_S=1 RUN_DIR="$tmp_run/dk_short_run" \
+    MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null 2>&1; then
+    echo "FAIL: run.sh start overwrote truncated 12-hex container.id" >&2; exit 1
+fi
+[[ $(<"$tmp_run/dk_short_run/container.id") == "0123456789ab" ]] || { echo "FAIL: run.sh start altered truncated container.id" >&2; exit 1; }
+
+# 5e) smoke.sh must exit non-zero when smoke.py succeeds but run.sh stop fails.
 mkdir -p "$tmp_run/smoke_mock/configs" "$tmp_run/smoke_mock/tools"
 cp configs/muse-i4r-256k.yaml "$tmp_run/smoke_mock/configs/"
 cp tools/smoke.sh "$tmp_run/smoke_mock/tools/smoke.sh"

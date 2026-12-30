@@ -214,26 +214,36 @@ stop_native() {
     return 1
 }
 
-# Pure read-only lookup of the recorded container ID (never mutates $cid_file).
+# Pure read-only lookup of the recorded 64-hex container ID (never mutates $cid_file).
+# Exit codes: 0 = valid 64-hex CID printed, 1 = no cid_file present, 2 = invalid/truncated/symlink cid_file.
 read_recorded_cid() {
-    [[ -f $cid_file && ! -L $cid_file ]] || return 1
+    if [[ -L $cid_file ]]; then
+        echo "Refusing symlink container.id: $cid_file" >&2
+        return 2
+    fi
+    [[ -f $cid_file ]] || return 1
     local cid
     cid=$(<"$cid_file")
-    [[ $cid =~ ^[0-9a-f]{12,64}$ ]] || return 1
+    if [[ ! $cid =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Invalid or non-full container ID in $cid_file (expected 64 lowercase hex chars); refusing to modify" >&2
+        return 2
+    fi
     printf '%s\n' "$cid"
 }
 
-# Return 0 only when Docker responds cleanly AND the full CID is absent from `docker ps -aq --no-trunc`.
+# Return 0 only when Docker responds cleanly AND the full 64-hex CID is absent from `docker ps -aq --no-trunc`.
 docker_cid_absent() {
     local cid=$1 list
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || return 1
     list=$(docker ps -aq --no-trunc 2>/dev/null) || return 1
     ! grep -Fxq "$cid" <<< "$list"
 }
 
-# Check label radiance.16gb=1 on a recorded CID without side effects.
+# Check label radiance.16gb=1 on a recorded 64-hex CID without side effects.
 # Exit codes: 0 = verified owned, 1 = provably absent, 2 = exists without label, 3 = docker query error.
 docker_check_owned() {
     local cid=$1 lbl
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || return 3
     if lbl=$(docker inspect --format '{{index .Config.Labels "radiance.16gb"}}' "$cid" 2>/dev/null); then
         [[ $lbl == 1 ]] && return 0
         return 2
@@ -258,8 +268,13 @@ case "$preset" in
             fi
             fail "No running native radiance-16gb server recorded in $run_dir (for Docker, run USE_DOCKER=1 ./run.sh stop)"
         fi
-        id=$(read_recorded_cid || true)
-        [[ -n $id ]] || fail "No Docker radiance-16gb container recorded in $run_dir"
+        cid_rc=0
+        id=$(read_recorded_cid) || cid_rc=$?
+        if (( cid_rc == 2 )); then
+            exit 1
+        elif (( cid_rc != 0 )) || [[ -z $id ]]; then
+            fail "No Docker radiance-16gb container recorded in $run_dir"
+        fi
         own_rc=0
         docker_check_owned "$id" || own_rc=$?
         case "$own_rc" in
@@ -283,8 +298,13 @@ case "$preset" in
             [[ -f $log_file && ! -L $log_file ]] || fail "No native log file found in $run_dir (for Docker, run USE_DOCKER=1 ./run.sh logs)"
             exec tail -n 100 -f "$log_file"
         fi
-        id=$(read_recorded_cid || true)
-        [[ -n $id ]] || fail "No Docker container recorded in $run_dir"
+        cid_rc=0
+        id=$(read_recorded_cid) || cid_rc=$?
+        if (( cid_rc == 2 )); then
+            exit 1
+        elif (( cid_rc != 0 )) || [[ -z $id ]]; then
+            fail "No Docker container recorded in $run_dir"
+        fi
         own_rc=0
         docker_check_owned "$id" || own_rc=$?
         case "$own_rc" in
@@ -440,10 +460,16 @@ PY
     exit $?
 fi
 
+startup_timeout=${STARTUP_TIMEOUT_S:-300}
+[[ $startup_timeout =~ ^[1-9][0-9]*$ ]] || fail 'STARTUP_TIMEOUT_S must be a positive integer'
+
 exec 9>"$lock_file"
 flock -x 9
-old=$(read_recorded_cid || true)
-if [[ -n $old ]]; then
+cid_rc=0
+old=$(read_recorded_cid) || cid_rc=$?
+if (( cid_rc == 2 )); then
+    exit 1
+elif (( cid_rc == 0 )) && [[ -n $old ]]; then
     own_rc=0
     docker_check_owned "$old" || own_rc=$?
     if (( own_rc == 1 )); then
@@ -464,12 +490,13 @@ id=$(docker run -d --name "$container_name" --label radiance.16gb=1 --init --net
     -e GPU_MAX_ALLOC_PERCENT=100 \
     -e GPU_MAX_HEAP_SIZE=100 \
     "$image" /build/bin/radiance --config /config.yaml)
+[[ $id =~ ^[0-9a-f]{64}$ ]] || fail "Unexpected container ID from docker run: $id"
 tmp_cid=$(mktemp "$run_dir/cid-XXXXXX")
 chmod 600 "$tmp_cid"
 printf '%s\n' "$id" >"$tmp_cid"
 mv -f "$tmp_cid" "$cid_file"
 
-for ((i=0; i<300; ++i)); do
+for ((i=0; i<startup_timeout; ++i)); do
     state=$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null || true)
     if [[ $state == false ]]; then
         docker logs --tail 45 "$id" >&2 || true
@@ -479,6 +506,10 @@ for ((i=0; i<300; ++i)); do
             echo "Warning: failed to remove exited container $id; keeping $cid_file" >&2
         fi
         exit 1
+    fi
+    if [[ $state != true ]]; then
+        sleep 1
+        continue
     fi
     if curl --max-time 2 -fs "http://127.0.0.1:$port/health" >/dev/null; then
         echo "READY :$port"
