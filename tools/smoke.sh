@@ -31,7 +31,14 @@ finish() {
             tail -n 45 "$run_dir/server.log" >&2 || true
         fi
     fi
-    RUN_DIR="$run_dir" USE_DOCKER="$use_docker" ./run.sh stop >/dev/null 2>&1 || true
+    local stop_rc=0
+    RUN_DIR="$run_dir" USE_DOCKER="$use_docker" ./run.sh stop >/dev/null || stop_rc=$?
+    if (( stop_rc )); then
+        echo "ERROR: failed to stop radiance-16gb cleanly (rc=$stop_rc)" >&2
+        if (( code == 0 )); then
+            exit "$stop_rc"
+        fi
+    fi
 }
 
 if [[ $use_docker == 1 ]]; then

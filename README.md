@@ -105,7 +105,7 @@ Because Radiance streams the `int8`-quantized vision weights (`1.82 GiB`) from p
 
 #### 8K Long-Context Distribution Fidelity vs. Unquantized BF16 (14,993 Scored Positions, `kld-top=256`)
 
-Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf16` KV) using `format=radiance-kld-top-1`, `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`), and a fixed 3-document pre-release 8K corpus (`corpus_fnv1a64=1374c310bfda9d67`, 14,996 input tokens / 14,993 scored positions: Japanese 4,405, C++ 3,456, Mixed 7,132 scored positions — 3.5x beyond the 2,048 sliding window):
+Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf16` KV) using `format=radiance-kld-top-1`, `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`), and a fixed 3-document pre-release 8K corpus (`corpus_fnv1a64=1374c310bfda9d67`, 14,996 input tokens / 14,993 scored positions: Japanese 4,405, C++ 3,456, Mixed 7,132 scored positions — 3.5x beyond the 2,048 sliding window). Because that pre-release internal corpus is not redistributed in this repository, exact reproduction on the identical input is not possible; use `tools/bench_kld.py --corpus <file.jsonl>` to pin a fixed corpus for reproducible A/B comparisons:
 
 | Configuration | Radiance VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 Match ↑ | PPL (Ref `4.9252`) |
 |---|---:|---:|---:|---:|---:|

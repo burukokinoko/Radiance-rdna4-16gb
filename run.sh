@@ -214,17 +214,34 @@ stop_native() {
     return 1
 }
 
+# Pure read-only lookup of the recorded container ID (never mutates $cid_file).
 read_recorded_cid() {
     [[ -f $cid_file && ! -L $cid_file ]] || return 1
     local cid
     cid=$(<"$cid_file")
-    [[ $cid =~ ^[0-9a-f]{12,64}$ ]] || { rm -f "$cid_file"; return 1; }
-    if docker inspect --format '{{index .Config.Labels "radiance.16gb"}}' "$cid" 2>/dev/null | grep -qx '1'; then
-        printf '%s\n' "$cid"
-        return 0
+    [[ $cid =~ ^[0-9a-f]{12,64}$ ]] || return 1
+    printf '%s\n' "$cid"
+}
+
+# Return 0 only when Docker responds cleanly AND the full CID is absent from `docker ps -aq --no-trunc`.
+docker_cid_absent() {
+    local cid=$1 list
+    list=$(docker ps -aq --no-trunc 2>/dev/null) || return 1
+    ! grep -Fxq "$cid" <<< "$list"
+}
+
+# Check label radiance.16gb=1 on a recorded CID without side effects.
+# Exit codes: 0 = verified owned, 1 = provably absent, 2 = exists without label, 3 = docker query error.
+docker_check_owned() {
+    local cid=$1 lbl
+    if lbl=$(docker inspect --format '{{index .Config.Labels "radiance.16gb"}}' "$cid" 2>/dev/null); then
+        [[ $lbl == 1 ]] && return 0
+        return 2
     fi
-    rm -f "$cid_file"
-    return 1
+    if docker_cid_absent "$cid"; then
+        return 1
+    fi
+    return 3
 }
 
 case "$preset" in
@@ -242,19 +259,25 @@ case "$preset" in
             fail "No running native radiance-16gb server recorded in $run_dir (for Docker, run USE_DOCKER=1 ./run.sh stop)"
         fi
         id=$(read_recorded_cid || true)
-        [[ -n $id ]] || fail "No running Docker radiance-16gb container recorded in $run_dir"
-        if ! docker stop -t 60 "$id" >/dev/null 2>&1; then
-            if docker inspect "$id" >/dev/null 2>&1; then
-                fail "Failed to stop container $id; keeping $cid_file"
-            fi
+        [[ -n $id ]] || fail "No Docker radiance-16gb container recorded in $run_dir"
+        own_rc=0
+        docker_check_owned "$id" || own_rc=$?
+        case "$own_rc" in
+            0) ;;
+            1)
+                rm -f "$cid_file"
+                fail "Recorded container $id no longer exists (removed stale container.id)" ;;
+            2)
+                fail "Container $id does not carry label radiance.16gb=1; refusing to stop (keeping $cid_file)" ;;
+            *)
+                fail "Cannot verify container $id via Docker; keeping $cid_file" ;;
+        esac
+        docker stop -t 60 "$id" >/dev/null 2>&1 || true
+        if docker rm "$id" >/dev/null 2>&1 || docker_cid_absent "$id"; then
+            rm -f "$cid_file"
+            exit 0
         fi
-        if docker inspect "$id" >/dev/null 2>&1; then
-            if ! docker rm "$id" >/dev/null 2>&1; then
-                fail "Failed to remove container $id; keeping $cid_file"
-            fi
-        fi
-        rm -f "$cid_file"
-        exit 0 ;;
+        fail "Failed to stop/remove container $id or confirm its absence; keeping $cid_file" ;;
     logs)
         if [[ $use_docker != 1 ]]; then
             [[ -f $log_file && ! -L $log_file ]] || fail "No native log file found in $run_dir (for Docker, run USE_DOCKER=1 ./run.sh logs)"
@@ -262,7 +285,14 @@ case "$preset" in
         fi
         id=$(read_recorded_cid || true)
         [[ -n $id ]] || fail "No Docker container recorded in $run_dir"
-        exec docker logs -f "$id" ;;
+        own_rc=0
+        docker_check_owned "$id" || own_rc=$?
+        case "$own_rc" in
+            0) exec docker logs -f "$id" ;;
+            1) fail "Recorded container $id no longer exists (run USE_DOCKER=1 ./run.sh stop to clear)" ;;
+            2) fail "Container $id does not carry label radiance.16gb=1" ;;
+            *) fail "Cannot query Docker for container $id" ;;
+        esac ;;
     muse-i6r-256k|muse-i4r-256k|muse-i4r-512k|muse-i4r-512k-d0)
         cfg="configs/$preset.yaml" ;;
     *) fail "Unknown preset: $preset (run ./run.sh help)" ;;
@@ -413,7 +443,15 @@ fi
 exec 9>"$lock_file"
 flock -x 9
 old=$(read_recorded_cid || true)
-[[ -z $old ]] || fail "Container already exists ($old; stop with USE_DOCKER=1 ./run.sh stop)"
+if [[ -n $old ]]; then
+    own_rc=0
+    docker_check_owned "$old" || own_rc=$?
+    if (( own_rc == 1 )); then
+        rm -f "$cid_file"
+    else
+        fail "Container already recorded ($old; stop with USE_DOCKER=1 ./run.sh stop)"
+    fi
+fi
 
 id=$(docker run -d --name "$container_name" --label radiance.16gb=1 --init --network host \
     --user "$(id -u):$(id -g)" --device /dev/kfd --device /dev/dri \
@@ -432,10 +470,14 @@ printf '%s\n' "$id" >"$tmp_cid"
 mv -f "$tmp_cid" "$cid_file"
 
 for ((i=0; i<300; ++i)); do
-    if [[ $(docker inspect -f '{{.State.Running}}' "$id") != true ]]; then
-        docker logs --tail 45 "$id" >&2
-        docker rm "$id" >/dev/null || true
-        rm -f "$cid_file"
+    state=$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null || true)
+    if [[ $state == false ]]; then
+        docker logs --tail 45 "$id" >&2 || true
+        if docker rm "$id" >/dev/null 2>&1 || docker_cid_absent "$id"; then
+            rm -f "$cid_file"
+        else
+            echo "Warning: failed to remove exited container $id; keeping $cid_file" >&2
+        fi
         exit 1
     fi
     if curl --max-time 2 -fs "http://127.0.0.1:$port/health" >/dev/null; then
@@ -444,8 +486,10 @@ for ((i=0; i<300; ++i)); do
     fi
     sleep 1
 done
-docker logs --tail 35 "$id" >&2
-if docker rm -f "$id" >/dev/null 2>&1; then
+docker logs --tail 35 "$id" >&2 || true
+if docker rm -f "$id" >/dev/null 2>&1 || docker_cid_absent "$id"; then
     rm -f "$cid_file"
+else
+    echo "Warning: failed to remove timed-out container $id; keeping $cid_file" >&2
 fi
 fail 'Startup timed out'

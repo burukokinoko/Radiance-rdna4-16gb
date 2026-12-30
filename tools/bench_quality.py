@@ -109,18 +109,39 @@ def _apply_host_rlimits() -> None:
             pass
 
 
-def _kill_cid_file(cid_path: Path | None) -> None:
+def _kill_cid_file(cid_path: Path | None) -> str | None:
+    """Force-remove a Docker container recorded in `cid_path`. Never raises; returns error message if unconfirmed."""
     if cid_path is None or not cid_path.is_file():
-        return
+        return None
     try:
         cid = cid_path.read_text().strip()
-    except OSError:
-        return
-    if cid:
-        subprocess.run(
+    except OSError as e:
+        return f"cannot read cidfile ({e})"
+    if not cid:
+        return None
+    try:
+        p = subprocess.run(
             ["docker", "rm", "-f", cid],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=15,
         )
+        if p.returncode == 0:
+            return None
+        rm_err = (p.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        rm_err = "docker rm -f timed out"
+    except OSError as e:
+        rm_err = str(e)
+    # Confirm whether the container is actually absent (e.g. already removed by --rm).
+    try:
+        ps = subprocess.run(
+            ["docker", "ps", "-aq", "--no-trunc"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10,
+        )
+        if ps.returncode == 0 and cid not in ps.stdout.splitlines():
+            return None
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    return f"container {cid[:12]} cleanup unconfirmed ({rm_err})"
 
 
 def _run_popen_bounded(
@@ -150,9 +171,7 @@ def _run_popen_bounded(
     total_lock = threading.Lock()
     total_bytes = [0]
 
-    def _force_kill() -> None:
-        if cid_path is not None:
-            _kill_cid_file(cid_path)
+    def _kill_proc() -> None:
         try:
             if proc.poll() is None:
                 proc.kill()
@@ -160,9 +179,12 @@ def _run_popen_bounded(
             pass
 
     def _reader(stream, dst: bytearray) -> None:
+        # Use read1() so flushed chunks > max_output_bytes are detected immediately without waiting
+        # to fill a full 4096-byte buffer, and never invoke blocking Docker commands from the reader.
+        read_fn = getattr(stream, "read1", stream.read)
         try:
             while True:
-                chunk = stream.read(4096)
+                chunk = read_fn(4096)
                 if not chunk:
                     break
                 with total_lock:
@@ -172,7 +194,6 @@ def _run_popen_bounded(
                     total_bytes[0] += len(chunk)
                     if total_bytes[0] > max_output_bytes:
                         overflow.set()
-                        _force_kill()
                         break
         except OSError:
             pass
@@ -204,32 +225,41 @@ def _run_popen_bounded(
     t_in.start()
 
     fail_reason: str | None = None
+    cleanup_err: str | None = None
     deadline = time.monotonic() + timeout_s
     try:
         while proc.poll() is None:
             if overflow.is_set():
                 fail_reason = f"output limit exceeded (>{max_output_bytes} B)"
-                _force_kill()
+                _kill_proc()
                 break
             if time.monotonic() >= deadline:
                 fail_reason = f"timeout (>{timeout_s:.0f}s)"
-                _force_kill()
+                _kill_proc()
                 break
-            time.sleep(0.05)
+            time.sleep(0.02)
+    finally:
+        # Always kill & reap the local child process first, regardless of Docker cleanup outcome.
+        if proc.poll() is None:
+            _kill_proc()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            _force_kill()
-            proc.wait(timeout=5)
-    finally:
+            _kill_proc()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         if cid_path is not None:
-            _kill_cid_file(cid_path)
+            cleanup_err = _kill_cid_file(cid_path)
         t_in.join(timeout=1.0)
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
 
     if fail_reason is None and overflow.is_set():
         fail_reason = f"output limit exceeded (>{max_output_bytes} B)"
+    if cleanup_err is not None:
+        fail_reason = f"{fail_reason}; {cleanup_err}" if fail_reason else cleanup_err
     return proc.returncode, bytes(out_buf), bytes(err_buf), fail_reason
 
 
@@ -1280,11 +1310,35 @@ ORDER BY region ASC, region_rank ASC;
         ok, msg = t["grader"](golden[tid], trusted_cfg)
         assert ok is True, f"SELFTEST POSITIVE FAILED for {tid}: {msg}"
 
-    # 3) Verify early exit(0) and output flood are rejected by sentinel & bounded streaming reader.
+    # 3) Verify early exit(0), immediate +1 B output overflow, and cidfile cleanup error propagation.
     ok_early, msg_early = run_python_grader("import sys; sys.exit(0)", "assert False", trusted_cfg)
     assert ok_early is False and "sentinel" in msg_early, f"early exit(0) must fail: {ok_early} {msg_early}"
-    ok_flood, msg_flood = run_python_grader("print('A' * 200000)", "", trusted_cfg)
-    assert ok_flood is False and "output limit" in msg_flood, f"output flood must fail: {ok_flood} {msg_flood}"
+    t_ov0 = time.monotonic()
+    ok_ov1, msg_ov1 = run_python_grader(
+        f"import sys, time; sys.stdout.write('A' * {MAX_EXEC_OUTPUT_BYTES + 1}); sys.stdout.flush(); time.sleep(5)",
+        "", trusted_cfg,
+    )
+    dt_ov1 = time.monotonic() - t_ov0
+    assert ok_ov1 is False and "output limit" in msg_ov1 and dt_ov1 < 1.5, (
+        f"+1 B flushed overflow must abort promptly: ok={ok_ov1} msg={msg_ov1!r} dt={dt_ov1:.2f}s"
+    )
+    with tempfile.TemporaryDirectory(prefix="r16-ciderr-") as td_cid:
+        fake_cid = Path(td_cid) / "cid"
+        fake_cid.write_text("deadbeef12345678\n")
+        orig_run = subprocess.run
+        try:
+            def _fake_timeout(*a, **kw):
+                raise subprocess.TimeoutExpired(cmd=a[0], timeout=15)
+            subprocess.run = _fake_timeout
+            rc_c, _, _, reason_c = _run_popen_bounded(
+                [sys.executable, "-I", "-c", "import time; time.sleep(5)"],
+                b"", timeout_s=0.1, max_output_bytes=MAX_EXEC_OUTPUT_BYTES, cid_path=fake_cid,
+            )
+        finally:
+            subprocess.run = orig_run
+        assert rc_c is not None and reason_c is not None and "timeout" in reason_c and "cleanup unconfirmed" in reason_c, (
+            f"cidfile cleanup error must kill child and surface clearly: rc={rc_c} reason={reason_c!r}"
+        )
 
     # 4) Verify negative / malformed / adversarial cases are rejected cleanly without raising.
     negatives = [

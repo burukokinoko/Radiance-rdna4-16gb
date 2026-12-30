@@ -52,7 +52,7 @@ All evaluations were run on an **AMD Radeon AI PRO R9700 (`gfx1201`)**, using `-
 
 ### 1. 8K Long-Context Distribution Fidelity (14,993 Scored Positions vs. Unquantized BF16, `kld-top=256`)
 
-Evaluated with `format=radiance-kld-top-1` and `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`) on a fixed 3-document pre-release 8K corpus (`corpus_fnv1a64=1374c310bfda9d67`, 14,996 input tokens / 14,993 scored positions: Japanese `4,405` scored positions [`4,406` tok], C++ `3,456` scored positions [`3,457` tok], Mixed `7,132` scored positions [`7,133` tok] — 3.5x beyond the 2,048 sliding window so all 13 full-attention layers exercise KV cache quantization directly):
+Evaluated with `format=radiance-kld-top-1` and `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`) on a fixed 3-document pre-release internal 8K corpus (`corpus_fnv1a64=1374c310bfda9d67`, 14,996 input tokens / 14,993 scored positions: Japanese `4,405` scored positions [`4,406` tok], C++ `3,456` scored positions [`3,457` tok], Mixed `7,132` scored positions [`7,133` tok] — 3.5x beyond the 2,048 sliding window so all 13 full-attention layers exercise KV cache quantization directly). Because that internal pre-release corpus is not redistributed, exact reproduction on the identical input is not possible; use `tools/bench_kld.py --corpus <file.jsonl>` in `radiance-16gb` for fixed-corpus A/B comparisons:
 
 | Configuration | Radiance VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 Match ↑ | PPL (Ref `4.9252`) |
 |---|---:|---:|---:|---:|---:|

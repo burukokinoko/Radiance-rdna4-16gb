@@ -105,7 +105,7 @@ R9700 `gfx1201`・16 GB ハード上限下で、`max-num-batched-tokens: 1024`, 
 
 #### 8K 長文の確率分布忠実度
 
-未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、`format=radiance-kld-top-1`・`kld-top=256`（上位 256 トークンと残余一括による KL 下限、`radiance/docs/TOOLS.md` 参照）で固定 3 文書コーパス（`corpus_fnv1a64=1374c310bfda9d67`、入力 14,996 トークン / 採点 14,993 ポジション: 日本語 4,405 / C++ 3,456 / 混合 7,132 = スライディング窓 2,048 の 3.5 倍）を評価しました。
+未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、`format=radiance-kld-top-1`・`kld-top=256`（上位 256 トークンと残余一括による KL 下限、`radiance/docs/TOOLS.md` 参照）で公開前の内部 3 文書コーパス（`corpus_fnv1a64=1374c310bfda9d67`、入力 14,996 トークン / 採点 14,993 ポジション: 日本語 4,405 / C++ 3,456 / 混合 7,132 = スライディング窓 2,048 の 3.5 倍）を評価しました。元の内部コーパス自体は本リポジトリに同梱していないため公表値と同一入力での追試はできません。手元で再現比較を行う場合は `tools/bench_kld.py --corpus` に固定 JSONL を指定してください。
 
 | 構成 | Radiance 使用 VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 一致率 ↑ | PPL (基準 `4.9252`) |
 |---|---:|---:|---:|---:|---:|

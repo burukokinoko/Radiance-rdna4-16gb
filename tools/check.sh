@@ -114,6 +114,65 @@ if [[ -e $tmp_run/exec_run/server.state ]]; then
     echo "FAIL: server.state not removed after clean stop" >&2; exit 1
 fi
 
+# 5) Docker communication-error & read-only logs tests for run.sh + smoke.sh stop-failure propagation.
+mkdir -m 700 "$tmp_run/dk_run"
+mkdir -p "$tmp_run/dk_err_bin" "$tmp_run/dk_stoperr_bin" "$tmp_run/smoke_mock"
+fake_cid="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+printf '%s\n' "$fake_cid" >"$tmp_run/dk_run/container.id"
+cat >"$tmp_run/dk_err_bin/docker" <<'SH'
+#!/usr/bin/env bash
+echo "Cannot connect to the Docker daemon" >&2
+exit 1
+SH
+cat >"$tmp_run/dk_stoperr_bin/docker" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == inspect ]]; then
+    echo "1"
+    exit 0
+fi
+echo "Docker daemon communication error" >&2
+exit 1
+SH
+chmod +x "$tmp_run/dk_err_bin/docker" "$tmp_run/dk_stoperr_bin/docker"
+
+# 5a) inspect failure on logs and stop must exit non-zero AND preserve container.id.
+if PATH="$tmp_run/dk_err_bin:$PATH" USE_DOCKER=1 RUN_DIR="$tmp_run/dk_run" ./run.sh logs >/dev/null 2>&1; then
+    echo "FAIL: run.sh logs succeeded despite Docker daemon error" >&2; exit 1
+fi
+[[ -f $tmp_run/dk_run/container.id ]] || { echo "FAIL: run.sh logs deleted container.id on Docker error" >&2; exit 1; }
+if PATH="$tmp_run/dk_err_bin:$PATH" USE_DOCKER=1 RUN_DIR="$tmp_run/dk_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop succeeded despite Docker daemon error" >&2; exit 1
+fi
+[[ -f $tmp_run/dk_run/container.id ]] || { echo "FAIL: run.sh stop deleted container.id on inspect error" >&2; exit 1; }
+
+# 5b) inspect succeeds (label=1), then stop/rm/ps all fail -> must exit non-zero AND preserve container.id.
+if PATH="$tmp_run/dk_stoperr_bin:$PATH" USE_DOCKER=1 RUN_DIR="$tmp_run/dk_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop succeeded when stop/rm/ps failed" >&2; exit 1
+fi
+[[ -f $tmp_run/dk_run/container.id ]] || { echo "FAIL: run.sh stop deleted container.id when removal unconfirmed" >&2; exit 1; }
+
+# 5c) smoke.sh must exit non-zero when smoke.py succeeds but run.sh stop fails.
+mkdir -p "$tmp_run/smoke_mock/configs" "$tmp_run/smoke_mock/tools"
+cp configs/muse-i4r-256k.yaml "$tmp_run/smoke_mock/configs/"
+cp tools/smoke.sh "$tmp_run/smoke_mock/tools/smoke.sh"
+cat >"$tmp_run/smoke_mock/run.sh" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == stop ]]; then
+    echo "mock stop failure" >&2
+    exit 1
+fi
+exit 0
+SH
+cat >"$tmp_run/smoke_mock/tools/smoke.py" <<'PY'
+import sys
+sys.exit(0)
+PY
+chmod +x "$tmp_run/smoke_mock/run.sh" "$tmp_run/smoke_mock/tools/smoke.sh"
+mkdir -m 700 "$tmp_run/smoke_run"
+if RUN_DIR="$tmp_run/smoke_run" "$tmp_run/smoke_mock/tools/smoke.sh" muse-i4r-256k >/dev/null 2>&1; then
+    echo "FAIL: smoke.sh exited 0 even though run.sh stop failed" >&2; exit 1
+fi
+
 python3 - <<'PY'
 from pathlib import Path
 import yaml
