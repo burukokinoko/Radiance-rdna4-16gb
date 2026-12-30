@@ -31,7 +31,16 @@ else
     gpu_targets=${GPU_TARGETS:-auto}
     with_ffmpeg=${WITH_FFMPEG:-AUTO}
 fi
-[[ $build_dir =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid BUILD_DIR: $build_dir" >&2; exit 2; }
+if [[ ! $build_dir =~ ^[A-Za-z0-9._-]+$ || $build_dir == . || $build_dir == .. ]]; then
+    echo "Invalid BUILD_DIR: $build_dir" >&2
+    exit 2
+fi
+rad_root=$(realpath -m "$PWD/radiance")
+build_abs=$(realpath -m "$rad_root/$build_dir")
+if [[ $(dirname "$build_abs") != "$rad_root" ]]; then
+    echo "BUILD_DIR escapes radiance/: $build_dir" >&2
+    exit 2
+fi
 image=${DOCKER_IMAGE:-rocm/dev-ubuntu-24.04}
 
 sensor=

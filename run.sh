@@ -8,30 +8,6 @@ name=radiance-16gb
 rad=${RAD_DIR:-$HOME/.local/share/radiance}
 use_docker=${USE_DOCKER:-0}
 image=${DOCKER_IMAGE:-rocm/dev-ubuntu-24.04}
-if [[ $use_docker == 1 ]]; then
-    build_dir=${BUILD_DIR:-build-hip-docker}
-else
-    build_dir=${BUILD_DIR:-build-hip}
-fi
-[[ $build_dir =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid BUILD_DIR: $build_dir" >&2; exit 2; }
-build="radiance/$build_dir"
-
-if [[ -n ${RUN_DIR:-} ]]; then
-    run_dir=$RUN_DIR
-elif [[ -n ${XDG_RUNTIME_DIR:-} && -d $XDG_RUNTIME_DIR && -w $XDG_RUNTIME_DIR ]]; then
-    run_dir="$XDG_RUNTIME_DIR/$name"
-else
-    run_dir="$HOME/.cache/$name/run"
-fi
-mkdir -p "$run_dir"
-chmod 700 "$run_dir"
-[[ -O $run_dir && ! -L $run_dir ]] || { echo "Unsafe runtime dir: $run_dir" >&2; exit 1; }
-
-state_file="$run_dir/server.state"
-log_file="$run_dir/server.log"
-lock_file="$run_dir/server.lock"
-native_cfg_file="$run_dir/active.yaml"
-cid_file="$run_dir/container.id"
 
 fail() { echo "$*" >&2; exit 1; }
 
@@ -57,18 +33,95 @@ Environment variables:
 HELP
 }
 
-# Print "<start_ticks>\t<exe_path>" for a live PID > 1, or return 1.
+preset=${1:-help}
+case "$preset" in
+    help|-h|--help) usage; exit 0 ;;
+esac
+
+if [[ $use_docker == 1 ]]; then
+    build_dir=${BUILD_DIR:-build-hip-docker}
+else
+    build_dir=${BUILD_DIR:-build-hip}
+fi
+if [[ ! $build_dir =~ ^[A-Za-z0-9._-]+$ || $build_dir == . || $build_dir == .. ]]; then
+    echo "Invalid BUILD_DIR: $build_dir" >&2
+    exit 2
+fi
+rad_root=$(realpath -m "$PWD/radiance")
+build_abs=$(realpath -m "$rad_root/$build_dir")
+if [[ $(dirname "$build_abs") != "$rad_root" ]]; then
+    echo "BUILD_DIR escapes radiance/: $build_dir" >&2
+    exit 2
+fi
+build="radiance/$build_dir"
+
+if [[ -n ${RUN_DIR:-} ]]; then
+    run_dir=$RUN_DIR
+elif [[ -n ${XDG_RUNTIME_DIR:-} && -d $XDG_RUNTIME_DIR && ! -L $XDG_RUNTIME_DIR && -O $XDG_RUNTIME_DIR && -w $XDG_RUNTIME_DIR ]]; then
+    run_dir="$XDG_RUNTIME_DIR/$name"
+else
+    cache_base="$HOME/.cache/$name"
+    [[ ! -L $cache_base ]] || fail "Refusing symlink cache dir: $cache_base"
+    if [[ ! -e $cache_base ]]; then
+        mkdir -p -m 700 "$cache_base"
+    fi
+    run_dir="$cache_base/run"
+fi
+
+# Validate RUN_DIR before touching permissions: never chmod an arbitrary pre-existing path or symlink.
+ensure_run_dir() {
+    if [[ -L $run_dir ]]; then
+        fail "Refusing symlink RUN_DIR: $run_dir"
+    fi
+    if [[ -e $run_dir ]]; then
+        [[ -d $run_dir ]] || fail "RUN_DIR is not a directory: $run_dir"
+        [[ -O $run_dir && -w $run_dir ]] || fail "RUN_DIR must be owned and writable by current user: $run_dir"
+        local perm
+        perm=$(stat -c '%a' "$run_dir")
+        if (( (8#$perm & 077) != 0 )); then
+            fail "Unsafe RUN_DIR permissions ($perm; require 0700 or tighter): $run_dir"
+        fi
+    else
+        local parent
+        parent=$(dirname "$run_dir")
+        [[ ! -L $parent ]] || fail "Refusing symlink parent of RUN_DIR: $parent"
+        [[ -d $parent && -w $parent ]] || fail "Parent of RUN_DIR does not exist or is not writable: $parent"
+        mkdir -m 700 "$run_dir"
+    fi
+}
+ensure_run_dir
+
+state_file="$run_dir/server.state"
+log_file="$run_dir/server.log"
+lock_file="$run_dir/server.lock"
+native_cfg_file="$run_dir/active.yaml"
+cid_file="$run_dir/container.id"
+dir_hash=$(printf '%s' "$run_dir" | sha256sum | cut -c1-8)
+container_name="${name}-${dir_hash}"
+
+# Print "<start_ticks>\t<exe_path>" for a live (non-zombie) PID > 1, or return 1.
 proc_identity() {
     local p=$1
     [[ $p =~ ^[1-9][0-9]*$ && $p -gt 1 && -r /proc/$p/stat ]] || return 1
-    local exe raw rest ticks
+    local exe raw rest state ticks
     exe=$(readlink -f "/proc/$p/exe" 2>/dev/null || true)
     [[ -n $exe ]] || return 1
     raw=$(<"/proc/$p/stat") 2>/dev/null || return 1
     rest=${raw##*) }
-    read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ticks _ <<< "$rest"
-    [[ $ticks =~ ^[0-9]+$ ]] || return 1
+    read -r state _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ticks _ <<< "$rest"
+    [[ $state != Z && $state != X && $ticks =~ ^[0-9]+$ ]] || return 1
     printf '%s\t%s\n' "$ticks" "$exe"
+}
+
+proc_start_ticks() {
+    local p=$1
+    [[ $p =~ ^[1-9][0-9]*$ && $p -gt 1 && -r /proc/$p/stat ]] || return 1
+    local raw rest state ticks
+    raw=$(<"/proc/$p/stat") 2>/dev/null || return 1
+    rest=${raw##*) }
+    read -r state _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ticks _ <<< "$rest"
+    [[ $state != Z && $state != X && $ticks =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$ticks"
 }
 
 is_matching_proc() {
@@ -79,6 +132,42 @@ is_matching_proc() {
     IFS=$'\t' read -r cur_ticks cur_exe <<< "$cur"
     [[ $cur_ticks == "$want_ticks" ]] || return 1
     [[ $cur_exe == "$want_exe" || $cur_exe == "$want_exe (deleted)" ]]
+}
+
+# Wait briefly for a freshly forked background child to complete execve into $want_exe.
+# Prints "<start_ticks>\t<actual_exe>" on success; kills & reaps the still-matching child on failure.
+wait_for_exec_identity() {
+    local p=$1 want_exe=$2 init_ticks="" cur cur_ticks cur_exe
+    for ((i=0; i<50; ++i)); do
+        cur=$(proc_identity "$p" || true)
+        if [[ -z $cur ]]; then
+            return 1
+        fi
+        IFS=$'\t' read -r cur_ticks cur_exe <<< "$cur"
+        if [[ -z $init_ticks ]]; then
+            init_ticks=$cur_ticks
+        elif [[ $cur_ticks != "$init_ticks" ]]; then
+            return 1
+        fi
+        if [[ $cur_exe == "$want_exe" || $cur_exe == "$want_exe (deleted)" ]]; then
+            printf '%s\t%s\n' "$init_ticks" "$cur_exe"
+            return 0
+        fi
+        sleep 0.1
+    done
+    # Timed out before reaching $want_exe: clean up the exact child we spawned so no orphan remains.
+    if [[ -n $init_ticks ]] && [[ $(proc_start_ticks "$p" || true) == "$init_ticks" ]]; then
+        kill -TERM "$p" >/dev/null 2>&1 || true
+        for ((i=0; i<20; ++i)); do
+            [[ $(proc_start_ticks "$p" || true) == "$init_ticks" ]] || break
+            sleep 0.1
+        done
+        if [[ $(proc_start_ticks "$p" || true) == "$init_ticks" ]]; then
+            kill -KILL "$p" >/dev/null 2>&1 || true
+        fi
+    fi
+    wait "$p" >/dev/null 2>&1 || true
+    return 1
 }
 
 read_state() {
@@ -107,10 +196,15 @@ stop_native() {
             kill -KILL "$saved_pid" >/dev/null 2>&1 || true
             for ((i=0; i<5; ++i)); do
                 if ! is_matching_proc "$saved_pid" "$saved_ticks" "$saved_exe"; then
+                    stopped=1
                     break
                 fi
                 sleep 1
             done
+        fi
+        if (( ! stopped )) && is_matching_proc "$saved_pid" "$saved_ticks" "$saved_exe"; then
+            echo "Failed to stop radiance process (pid $saved_pid); keeping $state_file" >&2
+            return 2
         fi
         rm -f "$state_file" "$native_cfg_file"
         return 0
@@ -120,45 +214,54 @@ stop_native() {
     return 1
 }
 
-find_docker_container() {
-    if [[ -f $cid_file && ! -L $cid_file ]]; then
-        local cid
-        cid=$(<"$cid_file")
-        if [[ -n $cid ]] && docker inspect --format '{{index .Config.Labels "radiance.16gb"}}' "$cid" 2>/dev/null | grep -qx '1'; then
-            printf '%s\n' "$cid"
-            return 0
-        fi
-        rm -f "$cid_file"
+read_recorded_cid() {
+    [[ -f $cid_file && ! -L $cid_file ]] || return 1
+    local cid
+    cid=$(<"$cid_file")
+    [[ $cid =~ ^[0-9a-f]{12,64}$ ]] || { rm -f "$cid_file"; return 1; }
+    if docker inspect --format '{{index .Config.Labels "radiance.16gb"}}' "$cid" 2>/dev/null | grep -qx '1'; then
+        printf '%s\n' "$cid"
+        return 0
     fi
-    docker ps -aq --filter "name=^/$name$" --filter label=radiance.16gb=1 2>/dev/null | head -n 1 || true
+    rm -f "$cid_file"
+    return 1
 }
 
-preset=${1:-help}
 case "$preset" in
-    help|-h|--help) usage; exit 0 ;;
     stop)
         exec 9>"$lock_file"
         flock -x 9
-        if [[ $use_docker != 1 ]] && stop_native; then
-            exit 0
+        if [[ $use_docker != 1 ]]; then
+            rc=0
+            stop_native || rc=$?
+            if (( rc == 0 )); then
+                exit 0
+            elif (( rc == 2 )); then
+                exit 1
+            fi
+            fail "No running native radiance-16gb server recorded in $run_dir (for Docker, run USE_DOCKER=1 ./run.sh stop)"
         fi
-        id=$(find_docker_container)
-        if [[ -n $id ]]; then
-            docker stop -t 60 "$id" >/dev/null || true
-            docker rm "$id" >/dev/null || true
-            rm -f "$cid_file"
-            exit 0
+        id=$(read_recorded_cid || true)
+        [[ -n $id ]] || fail "No running Docker radiance-16gb container recorded in $run_dir"
+        if ! docker stop -t 60 "$id" >/dev/null 2>&1; then
+            if docker inspect "$id" >/dev/null 2>&1; then
+                fail "Failed to stop container $id; keeping $cid_file"
+            fi
         fi
-        if stop_native; then
-            exit 0
+        if docker inspect "$id" >/dev/null 2>&1; then
+            if ! docker rm "$id" >/dev/null 2>&1; then
+                fail "Failed to remove container $id; keeping $cid_file"
+            fi
         fi
-        fail 'No running radiance-16gb server or container found' ;;
+        rm -f "$cid_file"
+        exit 0 ;;
     logs)
-        if [[ $use_docker != 1 && -f $log_file ]]; then
+        if [[ $use_docker != 1 ]]; then
+            [[ -f $log_file && ! -L $log_file ]] || fail "No native log file found in $run_dir (for Docker, run USE_DOCKER=1 ./run.sh logs)"
             exec tail -n 100 -f "$log_file"
         fi
-        id=$(find_docker_container)
-        [[ -n $id ]] || fail 'No radiance-16gb log or container found'
+        id=$(read_recorded_cid || true)
+        [[ -n $id ]] || fail "No Docker container recorded in $run_dir"
         exec docker logs -f "$id" ;;
     muse-i6r-256k|muse-i4r-256k|muse-i4r-512k|muse-i4r-512k-d0)
         cfg="configs/$preset.yaml" ;;
@@ -269,15 +372,17 @@ PY
             RADIANCE_HOME="$PWD/$build/radiance_home" \
             nohup "$bin_exe" --config "$native_cfg_file" >"$log_file" 2>&1 </dev/null 9>&- &
         pid=$!
-        ident=$(proc_identity "$pid" || true)
+        ident=$(wait_for_exec_identity "$pid" "$bin_exe" || true)
         if [[ -z $ident ]]; then
             tail -n 45 "$log_file" >&2 || true
             rm -f "$state_file" "$native_cfg_file"
-            fail 'Failed to capture process identity after launch'
+            fail "Server failed to exec into $bin_exe"
         fi
         IFS=$'\t' read -r start_ticks actual_exe <<< "$ident"
-        printf '%s\t%s\t%s\n' "$pid" "$start_ticks" "$actual_exe" >"$state_file"
-        chmod 600 "$state_file"
+        tmp_state=$(mktemp "$run_dir/state-XXXXXX")
+        chmod 600 "$tmp_state"
+        printf '%s\t%s\t%s\n' "$pid" "$start_ticks" "$actual_exe" >"$tmp_state"
+        mv -f "$tmp_state" "$state_file"
         for ((i=0; i<300; ++i)); do
             if ! is_matching_proc "$pid" "$start_ticks" "$actual_exe"; then
                 tail -n 45 "$log_file" >&2 || true
@@ -307,10 +412,10 @@ fi
 
 exec 9>"$lock_file"
 flock -x 9
-old=$(find_docker_container)
+old=$(read_recorded_cid || true)
 [[ -z $old ]] || fail "Container already exists ($old; stop with USE_DOCKER=1 ./run.sh stop)"
 
-id=$(docker run -d --name "$name" --label radiance.16gb=1 --init --network host \
+id=$(docker run -d --name "$container_name" --label radiance.16gb=1 --init --network host \
     --user "$(id -u):$(id -g)" --device /dev/kfd --device /dev/dri \
     --group-add "$(getent group render | cut -d: -f3)" \
     --group-add "$(getent group video | cut -d: -f3)" \
@@ -321,13 +426,15 @@ id=$(docker run -d --name "$name" --label radiance.16gb=1 --init --network host 
     -e GPU_MAX_ALLOC_PERCENT=100 \
     -e GPU_MAX_HEAP_SIZE=100 \
     "$image" /build/bin/radiance --config /config.yaml)
-printf '%s\n' "$id" >"$cid_file"
-chmod 600 "$cid_file"
+tmp_cid=$(mktemp "$run_dir/cid-XXXXXX")
+chmod 600 "$tmp_cid"
+printf '%s\n' "$id" >"$tmp_cid"
+mv -f "$tmp_cid" "$cid_file"
 
 for ((i=0; i<300; ++i)); do
     if [[ $(docker inspect -f '{{.State.Running}}' "$id") != true ]]; then
         docker logs --tail 45 "$id" >&2
-        docker rm "$id" >/dev/null
+        docker rm "$id" >/dev/null || true
         rm -f "$cid_file"
         exit 1
     fi
@@ -338,6 +445,7 @@ for ((i=0; i<300; ++i)); do
     sleep 1
 done
 docker logs --tail 35 "$id" >&2
-docker rm -f "$id" >/dev/null || true
-rm -f "$cid_file"
+if docker rm -f "$id" >/dev/null 2>&1; then
+    rm -f "$cid_file"
+fi
 fail 'Startup timed out'

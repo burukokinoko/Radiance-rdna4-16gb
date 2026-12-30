@@ -5,7 +5,7 @@ import json
 import urllib.error
 import urllib.request
 
-from vram_monitor import VramSampler
+from vram_monitor import VramSampler, bytes_to_gib, exceeds_vram_limit, gib_to_bytes
 
 RED_BLUE_GIF = (
     "R0lGODlhOAA4AIEAANweHgAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAZAAAACwAAAAAOAA4AAAIXQADABhIsKDBgwgT"
@@ -24,12 +24,12 @@ def main():
         "--max-vram-gib",
         type=float,
         default=0.0,
-        help="If > 0, fail if target GPU sysfs VRAM is unreadable or its continuous peak exceeds this ceiling",
+        help="If > 0, fail if target GPU sysfs VRAM is unreadable or its continuous byte-exact peak exceeds this ceiling",
     )
     ap.add_argument(
         "--gpu-card",
         default=None,
-        help="Target DRM card (e.g. card1 or 1; defaults to GPU_CARD / ROCR_VISIBLE_DEVICES / first AMD GPU)",
+        help="Target DRM card (e.g. card1 or 1; required on multi-GPU hosts when --max-vram-gib > 0)",
     )
     args = ap.parse_args()
     require_vram = args.max_vram_gib > 0
@@ -51,19 +51,23 @@ def main():
         raise SystemExit(f"VRAM monitoring failed: {e}") from e
 
     def check_vram(stage: str) -> str:
-        cur = sampler.sample_now()
-        peak = sampler.peak_gib
+        try:
+            cur_b = sampler.sample_now_bytes()
+        except RuntimeError as e:
+            raise SystemExit(f"VRAM read failed ({stage}): {e}") from e
+        peak_b = sampler.peak_bytes
         if require_vram:
-            if cur is None or peak is None:
+            if cur_b is None or peak_b is None:
                 raise SystemExit(f"VRAM unreadable ({stage}); cannot verify ceiling {args.max_vram_gib:.3f} GiB")
-            if peak > args.max_vram_gib:
+            if exceeds_vram_limit(peak_b, args.max_vram_gib):
                 raise SystemExit(
                     f"VRAM peak exceeded ({stage}, {sampler.card_name}): "
-                    f"peak={peak:.3f} GiB (cur={cur:.3f} GiB) > {args.max_vram_gib:.3f} GiB"
+                    f"peak={peak_b} B ({bytes_to_gib(peak_b):.3f} GiB) > "
+                    f"{gib_to_bytes(args.max_vram_gib)} B ({args.max_vram_gib:.3f} GiB)"
                 )
-        if cur is None or peak is None:
+        if cur_b is None or peak_b is None:
             return "vram=n/a"
-        return f"vram={cur:.3f}GiB(peak={peak:.3f}GiB,{sampler.card_name})"
+        return f"vram={bytes_to_gib(cur_b):.3f}GiB(peak={bytes_to_gib(peak_b):.3f}GiB,{sampler.card_name})"
 
     try:
         def check_chat(model, prompt, expected, min_tokens=0):
@@ -150,16 +154,20 @@ def main():
         if not 0 <= answer.find("red") < answer.find("blue"):
             raise SystemExit(f"Video colour order mismatch: {answer!r}")
     finally:
-        sampler.stop()
+        try:
+            sampler.stop()
+        except RuntimeError as e:
+            raise SystemExit(f"VRAM monitoring failed: {e}") from e
 
-    if require_vram and (sampler.peak_gib is None or sampler.peak_gib > args.max_vram_gib):
+    if require_vram and (sampler.peak_bytes is None or exceeds_vram_limit(sampler.peak_bytes, args.max_vram_gib)):
         raise SystemExit(
             f"VRAM peak exceeded (final, {sampler.card_name}): "
-            f"peak={sampler.peak_gib} GiB > {args.max_vram_gib:.3f} GiB"
+            f"peak={sampler.peak_bytes} B ({sampler.peak_gib} GiB) > "
+            f"{gib_to_bytes(args.max_vram_gib)} B ({args.max_vram_gib:.3f} GiB)"
         )
     print(
-        f"OK: 16GB Muse smoke passed (card={sampler.card_name}, peak={sampler.peak_gib} GiB, "
-        f"after={sampler.after_gib} GiB, samples={sampler.samples})",
+        f"OK: 16GB Muse smoke passed (card={sampler.card_name}, peak={sampler.peak_gib} GiB "
+        f"[{sampler.peak_bytes} B], after={sampler.after_gib} GiB, samples={sampler.samples})",
         flush=True,
     )
 

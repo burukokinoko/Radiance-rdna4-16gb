@@ -103,9 +103,9 @@ Because Radiance streams the `int8`-quantized vision weights (`1.82 GiB`) from p
 
 ### Quality Verification
 
-#### 8K Long-Context Distribution Fidelity vs. Unquantized BF16 (14,993 Positions, `kld-top=256`)
+#### 8K Long-Context Distribution Fidelity vs. Unquantized BF16 (14,993 Scored Positions, `kld-top=256`)
 
-Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf16` KV) using `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`) across 3 documents and 14,993 scored positions (Japanese 3K, C++ 3K, Mixed 7K — 3.5x beyond the 2,048 sliding window):
+Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf16` KV) using `format=radiance-kld-top-1`, `kld-top=256` (top-256 tail-lumped KL lower bound; see `radiance/docs/TOOLS.md`), and a fixed 3-document pre-release 8K corpus (`corpus_fnv1a64=1374c310bfda9d67`, 14,996 input tokens / 14,993 scored positions: Japanese 4,405, C++ 3,456, Mixed 7,132 scored positions — 3.5x beyond the 2,048 sliding window):
 
 | Configuration | Radiance VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 Match ↑ | PPL (Ref `4.9252`) |
 |---|---:|---:|---:|---:|---:|
@@ -180,7 +180,7 @@ Useful environment variables for `./run.sh`:
 
 #### Option A: Using a ROCm dev image with `USE_DOCKER=1`
 
-If you prefer building and running via a ROCm dev container (e.g. `rocm/dev-ubuntu-24.04` or a custom ROCm image). Native builds use `radiance/build-hip` and `USE_DOCKER=1` builds into `radiance/build-hip-docker` separately so CMake paths never collide:
+If you prefer building and running via a ROCm dev container (e.g. `rocm/dev-ubuntu-24.04` or a custom ROCm image). Native builds use `radiance/build-hip` and `USE_DOCKER=1` builds into `radiance/build-hip-docker` separately so CMake paths never collide (if upgrading from an older Docker build in `radiance/build-hip`, re-run `USE_DOCKER=1 ./tools/build.sh configure` or pass `BUILD_DIR=build-hip`):
 
 ```bash
 USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
@@ -227,9 +227,12 @@ python3 tools/bench_quality.py --preset muse-i4r-256k --exec-mode docker --exec-
 # Or target any already-running OpenAI-compatible server (non-code tasks by default):
 # python3 tools/bench_quality.py --url http://127.0.0.1:8071
 
-# 3) 8K long-context KL divergence vs. unquantized BF16 (default --kld-top 256 lower bound; pass --corpus to pin input)
+# 3) 8K long-context KL divergence vs. unquantized BF16 (default --kld-top 256 is a KL lower bound;
+#    without --corpus a 3-doc corpus is generated from current repo files, so pass --corpus to pin input across revisions)
 python3 tools/bench_kld.py --selftest             # offline kld.json & corpus provenance check
 python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k --layer-offload
+# Or pin a fixed corpus JSONL explicitly:
+# python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k --corpus ./my_corpus_8k.jsonl --layer-offload
 python3 tools/bench_kld.py eval --ref-dir ./kld_ref_8k --kv bf16 i6r i4r --out kld8k_summary.json
 ```
 

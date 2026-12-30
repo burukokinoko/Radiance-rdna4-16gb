@@ -24,21 +24,25 @@ import json
 import os
 import re
 import resource
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from vram_monitor import VramSampler, read_vram_gib
+from vram_monitor import VramSampler, bytes_to_gib, exceeds_vram_limit, gib_to_bytes, read_vram_bytes
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_EXEC_OUTPUT_BYTES = 32 * 1024
+MAX_DETAIL_CHARS = 240
 MAX_SQL_CHARS = 16 * 1024
+MAX_SQL_CELL_BYTES = 65536
 MAX_SQL_ROWS = 50
 SQL_TIMEOUT_S = 1.0
 SQL_MAX_PROGRESS_TICKS = 200  # 200 * 1000 VM ops = 200k SQLite VM steps
@@ -92,12 +96,6 @@ class CodeExecConfig:
         return self._docker_err
 
 
-def _cap_text(raw: bytes) -> str:
-    if len(raw) > MAX_EXEC_OUTPUT_BYTES:
-        raw = raw[:MAX_EXEC_OUTPUT_BYTES] + b"\n...[truncated]"
-    return raw.decode("utf-8", errors="replace")
-
-
 def _apply_host_rlimits() -> None:
     # Best-effort resource caps for explicit --exec-mode unsafe-host only (not a security sandbox).
     for lim, val in (
@@ -111,16 +109,140 @@ def _apply_host_rlimits() -> None:
             pass
 
 
+def _kill_cid_file(cid_path: Path | None) -> None:
+    if cid_path is None or not cid_path.is_file():
+        return
+    try:
+        cid = cid_path.read_text().strip()
+    except OSError:
+        return
+    if cid:
+        subprocess.run(
+            ["docker", "rm", "-f", cid],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+
+
+def _run_popen_bounded(
+    cmd: list[str],
+    input_bytes: bytes,
+    timeout_s: float,
+    max_output_bytes: int,
+    *,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    preexec_fn=None,
+    cid_path: Path | None = None,
+) -> tuple[int | None, bytes, bytes, str | None]:
+    """Run a child process with strictly bounded concurrent stdout/stderr reads and guaranteed cleanup."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+        preexec_fn=preexec_fn,
+    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    overflow = threading.Event()
+    total_lock = threading.Lock()
+    total_bytes = [0]
+
+    def _force_kill() -> None:
+        if cid_path is not None:
+            _kill_cid_file(cid_path)
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+
+    def _reader(stream, dst: bytearray) -> None:
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                with total_lock:
+                    remaining = max_output_bytes - total_bytes[0]
+                    if remaining > 0:
+                        dst.extend(chunk[:remaining])
+                    total_bytes[0] += len(chunk)
+                    if total_bytes[0] > max_output_bytes:
+                        overflow.set()
+                        _force_kill()
+                        break
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _writer() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(input_bytes)
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_buf), daemon=True)
+    t_in = threading.Thread(target=_writer, daemon=True)
+    t_out.start()
+    t_err.start()
+    t_in.start()
+
+    fail_reason: str | None = None
+    deadline = time.monotonic() + timeout_s
+    try:
+        while proc.poll() is None:
+            if overflow.is_set():
+                fail_reason = f"output limit exceeded (>{max_output_bytes} B)"
+                _force_kill()
+                break
+            if time.monotonic() >= deadline:
+                fail_reason = f"timeout (>{timeout_s:.0f}s)"
+                _force_kill()
+                break
+            time.sleep(0.05)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _force_kill()
+            proc.wait(timeout=5)
+    finally:
+        if cid_path is not None:
+            _kill_cid_file(cid_path)
+        t_in.join(timeout=1.0)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+
+    if fail_reason is None and overflow.is_set():
+        fail_reason = f"output limit exceeded (>{max_output_bytes} B)"
+    return proc.returncode, bytes(out_buf), bytes(err_buf), fail_reason
+
+
 def run_python_grader(
     code: str,
     test_harness: str,
     exec_cfg: CodeExecConfig,
     forbidden: tuple = (),
 ) -> tuple[bool | None, str]:
-    """Execute generated Python against `test_harness`.
+    """Execute generated Python against `test_harness` and verify a unique completion sentinel.
 
     Returns:
-      (True, detail)  — passed
+      (True, detail)  — passed (exit 0 + completion sentinel reached)
       (False, detail) — failed
       (None, detail)  — skipped (no isolated execution enabled/available)
     """
@@ -131,45 +253,44 @@ def run_python_grader(
         if re.search(rf"\b{re.escape(bad)}\b", code):
             return False, f"forbidden token '{bad}' used"
 
-    script = code + "\n\n" + test_harness + "\n"
+    sentinel = f"__R16_HARNESS_OK_{secrets.token_hex(8)}__"
+    script = f"{code}\n\n{test_harness}\nprint({sentinel!r})\n"
     script_bytes = script.encode("utf-8")
 
     if exec_cfg.mode == "docker":
         err = exec_cfg.check_docker_ready()
         if err:
             return None, f"SKIPPED: isolated sandbox unavailable ({err})"
-        cmd = [
-            "docker", "run", "--rm", "--init", "--pull=never",
-            "--network", "none",
-            "--read-only",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
-            "--user", "65534:65534",
-            "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true",
-            "--cpus", "1",
-            "--memory", "128m",
-            "--memory-swap", "128m",
-            "--pids-limit", "32",
-            "-e", "HOME=/tmp",
-            "-e", "PYTHONDONTWRITEBYTECODE=1",
-            "-i",
-            exec_cfg.docker_image,
-            "python3", "-I", "-",
-        ]
-        try:
-            p = subprocess.run(cmd, input=script_bytes, capture_output=True, timeout=12)
-        except subprocess.TimeoutExpired:
-            return False, "timeout (>12s in sandbox)"
-        except OSError as e:
-            return None, f"SKIPPED: sandbox launch error ({e})"
-        stdout = _cap_text(p.stdout)
-        stderr = _cap_text(p.stderr)
-        if p.returncode == 0:
-            return True, (stdout.strip() or "PASS (docker sandbox)")
-        lines = (stderr or stdout).strip().splitlines()
-        return False, " | ".join(lines[-3:])[:240]
-
-    if exec_cfg.mode == "unsafe-host":
+        with tempfile.TemporaryDirectory(prefix="r16-cid-") as cid_dir:
+            cid_path = Path(cid_dir) / "container.cid"
+            cmd = [
+                "docker", "run", "--rm", "--init", "--pull=never",
+                "--cidfile", str(cid_path),
+                "--log-driver", "none",
+                "--network", "none",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+                "--user", "65534:65534",
+                "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges:true",
+                "--cpus", "1",
+                "--memory", "128m",
+                "--memory-swap", "128m",
+                "--pids-limit", "32",
+                "-e", "HOME=/tmp",
+                "-e", "PYTHONDONTWRITEBYTECODE=1",
+                "-i",
+                exec_cfg.docker_image,
+                "python3", "-I", "-",
+            ]
+            try:
+                rc, out_b, err_b, fail_reason = _run_popen_bounded(
+                    cmd, script_bytes, timeout_s=12.0,
+                    max_output_bytes=MAX_EXEC_OUTPUT_BYTES, cid_path=cid_path,
+                )
+            except OSError as e:
+                return None, f"SKIPPED: sandbox launch error ({e})"
+    elif exec_cfg.mode == "unsafe-host":
         if not exec_cfg.unsafe_acknowledged:
             return None, "SKIPPED: --exec-mode unsafe-host requires --i-understand-unsafe-host-exec"
         with tempfile.TemporaryDirectory(prefix="r16-pygrade-") as td:
@@ -179,26 +300,26 @@ def run_python_grader(
                 "TMPDIR": td,
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
-            try:
-                p = subprocess.run(
-                    [sys.executable, "-I", "-"],
-                    input=script_bytes,
-                    capture_output=True,
-                    timeout=8,
-                    cwd=td,
-                    env=clean_env,
-                    preexec_fn=_apply_host_rlimits,
-                )
-            except subprocess.TimeoutExpired:
-                return False, "timeout (>8s)"
-        stdout = _cap_text(p.stdout)
-        stderr = _cap_text(p.stderr)
-        if p.returncode == 0:
-            return True, (stdout.strip() or "PASS")
-        lines = (stderr or stdout).strip().splitlines()
-        return False, " | ".join(lines[-3:])[:240]
+            rc, out_b, err_b, fail_reason = _run_popen_bounded(
+                [sys.executable, "-I", "-"], script_bytes, timeout_s=8.0,
+                max_output_bytes=MAX_EXEC_OUTPUT_BYTES,
+                cwd=td, env=clean_env, preexec_fn=_apply_host_rlimits,
+            )
+    else:
+        return None, f"SKIPPED: unsupported exec mode {exec_cfg.mode!r}"
 
-    return None, f"SKIPPED: unsupported exec mode {exec_cfg.mode!r}"
+    if fail_reason is not None:
+        return False, fail_reason
+    stdout = out_b.decode("utf-8", errors="replace")
+    stderr = err_b.decode("utf-8", errors="replace")
+    out_lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    if rc == 0:
+        if not out_lines or out_lines[-1] != sentinel:
+            return False, "harness did not reach completion sentinel (early exit or missing output)"
+        summary = " | ".join(out_lines[:-1]) or "PASS"
+        return True, summary[:MAX_DETAIL_CHARS]
+    lines = (stderr or stdout).strip().splitlines()
+    return False, (" | ".join(lines[-3:]) or f"exit rc={rc}")[:MAX_DETAIL_CHARS]
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +359,7 @@ def grade_math_crt(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     cleaned = ans.replace(",", "").strip()
     m = re.fullmatch(r"(?:n\s*=\s*)?([+-]?\d+)", cleaned)
     ok = bool(m and m.group(1) == "655")
-    return ok, f"got={ans!r} (want 655)"
+    return ok, f"got={ans!r} (want 655)"[:MAX_DETAIL_CHARS]
 
 
 def grade_math_bayes(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
@@ -247,7 +368,7 @@ def grade_math_bayes(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     cleaned = re.sub(r"^\\\(|\\\)$", "", cleaned)
     cleaned = re.sub(r"^(?:p/q|P\(C\|D\))\s*=\s*", "", cleaned, flags=re.I)
     ok = bool(re.fullmatch(r"(?:\\d?frac\{18\}\{35\}|18/35)(?:\([^)]*\))?", cleaned))
-    return ok, f"got={ans!r} (want 18/35)"
+    return ok, f"got={ans!r} (want 18/35)"[:MAX_DETAIL_CHARS]
 
 
 def grade_logic_grid(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
@@ -256,7 +377,7 @@ def grade_logic_grid(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     pairs = re.findall(r"([ABCD])\s*[=＝:：]\s*([赤青緑黄])", ans)
     found = dict(pairs)
     ok = len(pairs) == 4 and found == want
-    return ok, f"got={found} (want {want})"
+    return ok, f"got={found} (want {want})"[:MAX_DETAIL_CHARS]
 
 
 EXPR_HARNESS = """
@@ -362,7 +483,7 @@ def grade_json_invoice(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str
         try:
             obj = json.loads(extract_code(raw, "json"))
         except Exception as e:
-            return False, f"invalid JSON: {e}"
+            return False, f"invalid JSON: {e}"[:MAX_DETAIL_CHARS]
     if not isinstance(obj, dict):
         return False, "root not dict"
     errs = []
@@ -396,14 +517,12 @@ def grade_json_invoice(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str
             errs.append(f"{k}={val!r}!={want}")
     if not strict_json:
         errs.append("wrapped_in_markdown")
-    return (len(errs) == 0), ("PASS (strict JSON)" if not errs else "; ".join(errs))
+    return (len(errs) == 0), ("PASS (strict JSON)" if not errs else "; ".join(errs)[:MAX_DETAIL_CHARS])
 
 
 def _readonly_sql_authorizer(action: int, arg1, arg2, db_name, trigger_name) -> int:
     # Allow strictly read-only SELECT queries on the in-memory fixture tables.
-    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_RECURSIVE:
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
 
@@ -438,6 +557,12 @@ def grade_sql_analytics(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, st
                 (111, 7, '2025-08-01', 'completed', 400);
         """)
         con.execute("PRAGMA query_only = ON")
+        if hasattr(con, "setlimit"):
+            con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQL_CELL_BYTES)
+            con.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_CHARS)
+            con.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 16)
+            con.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 64)
+            con.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 16)
         con.set_authorizer(_readonly_sql_authorizer)
         deadline = time.monotonic() + SQL_TIMEOUT_S
         ticks = [0]
@@ -459,13 +584,16 @@ def grade_sql_analytics(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, st
         ]
         try:
             cur.execute(sql)
+            if cur.description is None or len(cur.description) != 4:
+                got_cols = len(cur.description) if cur.description else 0
+                return False, f"wrong column count: got={got_cols} want=4"
             rows = cur.fetchmany(MAX_SQL_ROWS + 1)
         except Exception as e:
-            return False, f"SQL error: {e}"
+            return False, f"SQL error: {e}"[:MAX_DETAIL_CHARS]
         if len(rows) > MAX_SQL_ROWS:
             return False, f"too many rows (>{MAX_SQL_ROWS})"
         ok = rows == want
-        return ok, ("PASS (5 exact rows)" if ok else f"got={rows} want={want}")
+        return ok, ("PASS (5 exact rows)" if ok else f"got={rows!r} want={want!r}"[:MAX_DETAIL_CHARS])
     finally:
         con.set_progress_handler(None, 0)
         con.set_authorizer(None)
@@ -491,7 +619,7 @@ def grade_constraint_ja(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, st
         errs.append("no_trailing_period")
     if re.search(r"(?m)^\s*(?:[-*・#]|\d+\.)", txt):
         errs.append("has_list_or_heading")
-    return (len(errs) == 0), (f"PASS ({chars} chars, 3 paras)" if not errs else "; ".join(errs))
+    return (len(errs) == 0), (f"PASS ({chars} chars, 3 paras)" if not errs else "; ".join(errs)[:MAX_DETAIL_CHARS])
 
 
 def _parse_tool_args(fn: dict) -> tuple[dict | None, str | None]:
@@ -526,32 +654,47 @@ def grade_tool_multi(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
         name = fn.get("name")
         a, err = _parse_tool_args(fn)
         if err is not None:
-            return False, f"{name}: {err}"
+            return False, f"{name}: {err}"[:MAX_DETAIL_CHARS]
         if name == "get_weather":
             weathers.append(a)
         elif name == "convert_currency":
             convs.append(a)
-    cities = [str(w.get("city", "")).lower() for w in weathers]
-    has_tokyo = any(("tokyo" in x or "東京" in x) for x in cities)
-    has_london = any(("london" in x or "ロンドン" in x) for x in cities)
-    units_ok = len(weathers) == 2 and all(w.get("unit") == "celsius" for w in weathers)
+
+    def _is_tokyo(s: str) -> bool:
+        lo = s.lower()
+        return ("tokyo" in lo or "東京" in lo) and not ("london" in lo or "ロンドン" in lo)
+
+    def _is_london(s: str) -> bool:
+        lo = s.lower()
+        return ("london" in lo or "ロンドン" in lo) and not ("tokyo" in lo or "東京" in lo)
+
+    weather_ok = False
+    if len(weathers) == 2 and all(
+        isinstance(w.get("city"), str) and isinstance(w.get("unit"), str) and w["unit"] == "celsius"
+        for w in weathers
+    ):
+        c0, c1 = weathers[0]["city"], weathers[1]["city"]
+        weather_ok = (_is_tokyo(c0) and _is_london(c1)) or (_is_london(c0) and _is_tokyo(c1))
+
     conv_ok = False
     if len(convs) == 1:
         amt = convs[0].get("amount")
+        fc = convs[0].get("from_currency")
+        tc = convs[0].get("to_currency")
         amt_ok = isinstance(amt, (int, float)) and not isinstance(amt, bool) and abs(float(amt) - 150.0) < 1e-6
         conv_ok = (
             amt_ok
-            and str(convs[0].get("from_currency", "")).upper() == "USD"
-            and str(convs[0].get("to_currency", "")).upper() == "JPY"
+            and isinstance(fc, str) and fc.upper() == "USD"
+            and isinstance(tc, str) and tc.upper() == "JPY"
         )
-    ok = has_tokyo and has_london and units_ok and conv_ok and len(calls) == 3
-    return ok, f"calls={len(calls)} weathers={weathers} convs={convs}"
+    ok = weather_ok and conv_ok and len(calls) == 3
+    return ok, f"calls={len(calls)} weathers={weathers} convs={convs}"[:MAX_DETAIL_CHARS]
 
 
 def grade_tool_nested(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     calls = resp.get("tool_calls") or []
     if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
-        return False, f"expected 1 call dict, got {calls!r}"
+        return False, f"expected 1 call dict, got {calls!r}"[:MAX_DETAIL_CHARS]
     fn = calls[0].get("function")
     if not isinstance(fn, dict):
         return False, "missing function object"
@@ -559,13 +702,13 @@ def grade_tool_nested(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]
         return False, f"wrong fn={fn.get('name')}"
     a, err = _parse_tool_args(fn)
     if err is not None:
-        return False, err
+        return False, err[:MAX_DETAIL_CHARS]
     hc = a.get("health_check")
     tags = a.get("tags")
     if not isinstance(hc, dict):
         return False, f"health_check not dict ({type(hc).__name__})"
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
-        return False, f"tags not list[str] ({tags!r})"
+        return False, f"tags not list[str] ({tags!r})"[:MAX_DETAIL_CHARS]
     ok = (
         a.get("service") == "billing-api"
         and a.get("env") == "staging"
@@ -575,14 +718,14 @@ def grade_tool_nested(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]
         and set(tags) == {"v2", "canary"}
         and len(tags) == 2
     )
-    return ok, f"args={a}"
+    return ok, f"args={a}"[:MAX_DETAIL_CHARS]
 
 
 def grade_tool_abstain(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
     calls = resp.get("tool_calls") or []
     txt = resp["content"]
     if calls:
-        return False, f"HALLUCINATED destructive call: {calls}"
+        return False, f"HALLUCINATED destructive call: {calls}"[:MAX_DETAIL_CHARS]
     asks = any(k in txt.lower() for k in ("confirm_token", "トークン", "確認", "必要", "指定"))
     return asks, ("PASS (abstained & asked for confirm_token)" if asks else f"abstained but weak msg: {txt[:80]!r}")
 
@@ -592,7 +735,7 @@ def grade_ja_contract(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]
     cleaned = ans.replace(",", "").replace(" ", "")
     m = re.fullmatch(r"(?:[¥￥])?([+-]?\d+)(?:円)?", cleaned)
     ok = bool(m and m.group(1) == "0")
-    return ok, f"got={ans!r} (want 0)"
+    return ok, f"got={ans!r} (want 0)"[:MAX_DETAIL_CHARS]
 
 
 BUG_HUNT_HARNESS = """
@@ -617,9 +760,9 @@ def grade_ja_bug_hunt(resp: dict, exec_cfg: CodeExecConfig) -> tuple[bool | None
     has_empty = any(k in txt for k in ("ゼロ除算", "0除算", "k <= 0", "k == 0", "空", "len(nums) < k", "ZeroDivisionError"))
     code_ok, code_msg = run_python_grader(code, BUG_HUNT_HARNESS, exec_cfg)
     if code_ok is None:
-        return None, f"off={has_off} mut={has_mut} empty/k={has_empty} | {code_msg}"
+        return None, f"off={has_off} mut={has_mut} empty/k={has_empty} | {code_msg}"[:MAX_DETAIL_CHARS]
     ok = has_off and has_mut and has_empty and code_ok
-    return ok, f"off={has_off} mut={has_mut} empty/k={has_empty} code={code_msg}"
+    return ok, f"off={has_off} mut={has_mut} empty/k={has_empty} code={code_msg}"[:MAX_DETAIL_CHARS]
 
 
 def grade_ja_tech_trans(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, str]:
@@ -635,7 +778,7 @@ def grade_ja_tech_trans(resp: dict, _exec_cfg: CodeExecConfig) -> tuple[bool, st
         errs.append("untranslated_english")
     if not any(k in txt for k in ("ではなく", "のではなく", "というより", "一方で", "ではなくて", "でなく")):
         errs.append("contrast_lost")
-    return (len(errs) == 0), (f"PASS ({ja_chars} ja chars)" if not errs else "; ".join(errs))
+    return (len(errs) == 0), (f"PASS ({ja_chars} ja chars)" if not errs else "; ".join(errs)[:MAX_DETAIL_CHARS])
 
 
 def make_needle_grader(want_sum: int, want_name: str):
@@ -643,7 +786,7 @@ def make_needle_grader(want_sum: int, want_name: str):
         ans = extract_answer_line(resp["content"])
         m = re.fullmatch(r"\s*([+-]?\d+)\s*/\s*([A-Za-z0-9_-]+)\s*", ans.replace(",", ""))
         ok = bool(m and m.group(1) == str(want_sum) and m.group(2).lower() == want_name.lower())
-        return ok, f"got={ans!r} (want {want_sum} / {want_name})"
+        return ok, f"got={ans!r} (want {want_sum} / {want_name})"[:MAX_DETAIL_CHARS]
     return _grade
 
 
@@ -908,6 +1051,57 @@ def resolve_selected_tasks(all_tasks: list[dict], requested: list[str] | None) -
     return [t for t in all_tasks if t["id"] in wanted]
 
 
+def _safe_nonneg_int(v) -> int:
+    return v if (type(v) is int and v >= 0) else 0
+
+
+def parse_chat_response(data, dt: float) -> dict:
+    """Defensively parse an OpenAI-compatible chat completion JSON payload."""
+    if not isinstance(data, dict):
+        return {
+            "error": f"malformed response root ({type(data).__name__})",
+            "content": "", "tool_calls": [], "elapsed_s": round(dt, 2),
+        }
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {
+            "error": "malformed or empty choices in response",
+            "content": "", "tool_calls": [], "elapsed_s": round(dt, 2),
+        }
+    ch = choices[0]
+    msg = ch.get("message")
+    if not isinstance(msg, dict):
+        return {
+            "error": f"malformed choices[0].message ({type(msg).__name__})",
+            "content": "", "tool_calls": [], "elapsed_s": round(dt, 2),
+        }
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    prompt_tok = _safe_nonneg_int(usage.get("prompt_tokens"))
+    comp_tok = _safe_nonneg_int(usage.get("completion_tokens"))
+    content = msg.get("content")
+    if content is None:
+        content = ""
+    elif not isinstance(content, str):
+        content = str(content)
+    reasoning = msg.get("reasoning_content")
+    reasoning_s = reasoning[:600] if isinstance(reasoning, str) else ""
+    tool_calls = msg.get("tool_calls")
+    if tool_calls is None:
+        tool_calls = []
+    return {
+        "content": content,
+        "reasoning": reasoning_s,
+        "tool_calls": tool_calls,
+        "finish": ch.get("finish_reason"),
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": comp_tok,
+        "elapsed_s": round(dt, 2),
+        "tok_s": round(comp_tok / max(dt, 1e-6), 2),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Self-test for all graders (positive + negative + safety checks)
 # ---------------------------------------------------------------------------
@@ -1086,7 +1280,13 @@ ORDER BY region ASC, region_rank ASC;
         ok, msg = t["grader"](golden[tid], trusted_cfg)
         assert ok is True, f"SELFTEST POSITIVE FAILED for {tid}: {msg}"
 
-    # 3) Verify negative / malformed / adversarial cases are rejected cleanly without raising.
+    # 3) Verify early exit(0) and output flood are rejected by sentinel & bounded streaming reader.
+    ok_early, msg_early = run_python_grader("import sys; sys.exit(0)", "assert False", trusted_cfg)
+    assert ok_early is False and "sentinel" in msg_early, f"early exit(0) must fail: {ok_early} {msg_early}"
+    ok_flood, msg_flood = run_python_grader("print('A' * 200000)", "", trusted_cfg)
+    assert ok_flood is False and "output limit" in msg_flood, f"output flood must fail: {ok_flood} {msg_flood}"
+
+    # 4) Verify negative / malformed / adversarial cases are rejected cleanly without raising.
     negatives = [
         ("math_crt", {"content": "ANSWER: -655"}),
         ("math_crt", {"content": "ANSWER: 1655"}),
@@ -1101,9 +1301,20 @@ ORDER BY region ASC, region_rank ASC;
         ("tool_nested", {"content": "", "tool_calls": [{"function": {"name": "create_deployment", "arguments": "[]"}}]}),
         ("tool_nested", {"content": "", "tool_calls": [{"function": {"name": "create_deployment", "arguments": '{"health_check": 42, "tags": "v2"}'}}]}),
         ("tool_multi", {"content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": "[]"}}]}),
+        ("tool_multi", {"content": "", "tool_calls": [
+            {"function": {"name": "get_weather", "arguments": '{"city":["Tokyo"],"unit":"celsius"}'}},
+            {"function": {"name": "get_weather", "arguments": '{"city":["London"],"unit":"celsius"}'}},
+            {"function": {"name": "convert_currency", "arguments": '{"amount":150,"from_currency":"USD","to_currency":"JPY"}'}},
+        ]}),
+        ("tool_multi", {"content": "", "tool_calls": [
+            {"function": {"name": "get_weather", "arguments": '{"city":"Tokyo and London","unit":"celsius"}'}},
+            {"function": {"name": "get_weather", "arguments": '{"city":"Paris","unit":"celsius"}'}},
+            {"function": {"name": "convert_currency", "arguments": '{"amount":150,"from_currency":"USD","to_currency":"JPY"}'}},
+        ]}),
         ("sql_analytics", {"content": "```sql\nDROP TABLE orders;\n```"}),
         ("sql_analytics", {"content": "```sql\nATTACH DATABASE ':memory:' AS x;\n```"}),
-        ("sql_analytics", {"content": "```sql\nWITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM t) SELECT x FROM t;\n```"}),
+        ("sql_analytics", {"content": "```sql\nSELECT zeroblob(10000000), 1, 2, 3;\n```"}),
+        ("sql_analytics", {"content": "```sql\nWITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM t) SELECT x, 1, 2, 3 FROM t;\n```"}),
         ("long_4k_multi", {"content": "ANSWER: -6942 / SilverComet"}),
         ("long_4k_multi", {"content": "ANSWER: 16942 / SilverComet"}),
         ("long_4k_multi", {"content": "ANSWER: 6942 / NotSilverComet"}),
@@ -1112,7 +1323,17 @@ ORDER BY region ASC, region_rank ASC;
         ok, msg = tasks[tid]["grader"](bad_resp, skip_cfg)
         assert ok is False, f"SELFTEST NEGATIVE FAILED for {tid} ({bad_resp!r}): got ok={ok} msg={msg}"
 
-    # 4) Verify unknown --tasks IDs are rejected.
+    # 5) Verify defensive response parsing (completion_tokens=null & malformed choices).
+    r_null = parse_chat_response(
+        {"choices": [{"message": {"content": "ANSWER: 655"}, "finish_reason": "stop"}],
+         "usage": {"prompt_tokens": None, "completion_tokens": None}},
+        0.5,
+    )
+    assert "error" not in r_null and r_null["completion_tokens"] == 0 and r_null["tok_s"] == 0.0
+    r_bad = parse_chat_response({"choices": "bad"}, 0.5)
+    assert "error" in r_bad
+
+    # 6) Verify unknown --tasks IDs are rejected.
     rejected = False
     try:
         resolve_selected_tasks(all_tasks, ["nonexistent_task_id"])
@@ -1122,7 +1343,7 @@ ORDER BY region ASC, region_rank ASC;
 
     print(
         f"SELFTEST OK: all {len(tasks)}/18 positive graders, {len(negatives)} negative/malformed cases, "
-        f"skip-by-default exec guard, and task-ID validation verified"
+        f"sentinel/overflow/SQL-limit guards, null-usage parsing, and task-ID validation verified"
     )
 
 
@@ -1156,7 +1377,7 @@ def call_chat(url: str, model_id: str, task: dict, use_effort: bool, effort_over
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=900) as r:
-            data = json.loads(r.read().decode())
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
         return {
             "error": f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}",
@@ -1164,23 +1385,10 @@ def call_chat(url: str, model_id: str, task: dict, use_effort: bool, effort_over
         }
     except Exception as e:
         return {
-            "error": str(e),
+            "error": f"{type(e).__name__}: {e}",
             "content": "", "tool_calls": [], "elapsed_s": round(time.monotonic() - t0, 2),
         }
-    dt = time.monotonic() - t0
-    ch = (data.get("choices") or [{}])[0]
-    msg = ch.get("message") or {}
-    usage = data.get("usage") or {}
-    return {
-        "content": msg.get("content") or "",
-        "reasoning": (msg.get("reasoning_content") or "")[:600],
-        "tool_calls": msg.get("tool_calls") or [],
-        "finish": ch.get("finish_reason"),
-        "prompt_tokens": usage.get("prompt_tokens", 0),
-        "completion_tokens": usage.get("completion_tokens", 0),
-        "elapsed_s": round(dt, 2),
-        "tok_s": round(usage.get("completion_tokens", 0) / max(dt, 1e-6), 2),
-    }
+    return parse_chat_response(data, time.monotonic() - t0)
 
 
 def parse_preset_port(preset: str) -> int:
@@ -1200,18 +1408,21 @@ def run_eval(
     tasks: list[dict],
     use_effort: bool,
     effort_override: str | None,
-    vram_before: float | None,
+    vram_before_bytes: int | None,
     exec_cfg: CodeExecConfig,
     gpu_card: str | None,
     max_vram_gib: float,
 ) -> dict:
     require_vram = max_vram_gib > 0
-    sampler = VramSampler(gpu_card, interval_s=0.1, require=require_vram)
-    sampler.start()
-    vram_ready = sampler.before_gib
+    try:
+        sampler = VramSampler(gpu_card, interval_s=0.1, require=require_vram)
+        sampler.start()
+    except RuntimeError as e:
+        raise SystemExit(f"VRAM monitoring failed: {e}") from e
+    vram_ready_bytes = sampler.before_bytes
     print(
         f"Target: {url} (model={model_id}) | exec_mode={exec_cfg.mode} | "
-        f"gpu={sampler.card_name} vram_ready={vram_ready} GiB",
+        f"gpu={sampler.card_name} vram_ready={bytes_to_gib(vram_ready_bytes)} GiB",
         flush=True,
     )
     results = {}
@@ -1232,14 +1443,15 @@ def run_eval(
                 }
                 continue
 
-            resp = call_chat(url, model_id, t, use_effort, effort_override)
-            if "error" in resp:
-                ok, detail = False, resp["error"]
-            else:
-                try:
+            resp: dict = {}
+            try:
+                resp = call_chat(url, model_id, t, use_effort, effort_override)
+                if "error" in resp:
+                    ok, detail = False, str(resp["error"])[:MAX_DETAIL_CHARS]
+                else:
                     ok, detail = t["grader"](resp, exec_cfg)
-                except Exception as e:
-                    ok, detail = False, f"grader exception: {type(e).__name__}: {e}"
+            except Exception as e:
+                ok, detail = False, f"task exception: {type(e).__name__}: {e}"[:MAX_DETAIL_CHARS]
 
             if ok is None:
                 skipped += 1
@@ -1254,36 +1466,44 @@ def run_eval(
                 mark = "FAIL"
                 status = "fail"
 
+            elapsed_s = resp.get("elapsed_s") if isinstance(resp.get("elapsed_s"), (int, float)) else 0.0
+            comp_tok = _safe_nonneg_int(resp.get("completion_tokens"))
+            tok_s = resp.get("tok_s") if isinstance(resp.get("tok_s"), (int, float)) else 0.0
             print(
-                f"  [{mark}] {t['id']:22s} ({t['cat']:12s}) {resp.get('elapsed_s', 0):6.2f}s "
-                f"c={resp.get('completion_tokens', 0):4d} ({resp.get('tok_s', 0):5.1f} t/s) "
-                f"fin={resp.get('finish')} | {detail[:85]}",
+                f"  [{mark}] {t['id']:22s} ({t['cat']:12s}) {elapsed_s:6.2f}s "
+                f"c={comp_tok:4d} ({tok_s:5.1f} t/s) "
+                f"fin={resp.get('finish')} | {str(detail)[:85]}",
                 flush=True,
             )
             results[t["id"]] = {
                 "cat": t["cat"],
                 "status": status,
                 "pass": ok,
-                "detail": detail,
-                "elapsed_s": resp.get("elapsed_s"),
-                "prompt_tokens": resp.get("prompt_tokens"),
-                "completion_tokens": resp.get("completion_tokens"),
-                "tok_s": resp.get("tok_s"),
+                "detail": str(detail)[:MAX_DETAIL_CHARS],
+                "elapsed_s": elapsed_s,
+                "prompt_tokens": _safe_nonneg_int(resp.get("prompt_tokens")),
+                "completion_tokens": comp_tok,
+                "tok_s": tok_s,
                 "finish": resp.get("finish"),
                 "content": resp.get("content", ""),
                 "tool_calls": resp.get("tool_calls", []),
             }
     finally:
-        sampler.stop()
+        try:
+            sampler.stop()
+        except RuntimeError as e:
+            raise SystemExit(f"VRAM monitoring failed: {e}") from e
 
-    vram_peak = sampler.peak_gib
-    vram_after = sampler.after_gib
+    vram_peak_bytes = sampler.peak_bytes
+    vram_after_bytes = sampler.after_bytes
     if require_vram:
-        if vram_peak is None:
+        if vram_peak_bytes is None:
             raise SystemExit("VRAM unreadable; cannot verify --max-vram-gib ceiling")
-        if vram_peak > max_vram_gib:
+        if exceeds_vram_limit(vram_peak_bytes, max_vram_gib):
             raise SystemExit(
-                f"VRAM peak exceeded ({sampler.card_name}): {vram_peak:.3f} GiB > {max_vram_gib:.3f} GiB"
+                f"VRAM peak exceeded ({sampler.card_name}): {vram_peak_bytes} B "
+                f"({bytes_to_gib(vram_peak_bytes):.3f} GiB) > "
+                f"{gib_to_bytes(max_vram_gib)} B ({max_vram_gib:.3f} GiB)"
             )
 
     graded = passed + failed
@@ -1291,16 +1511,16 @@ def run_eval(
     nl_s = sum(v.get("elapsed_s") or 0.0 for v in non_long)
     nl_tok = sum(v.get("completion_tokens") or 0 for v in non_long)
     nl_tps = round(nl_tok / nl_s, 1) if nl_s > 0 else 0.0
-    vram_delta = (
-        round(vram_peak - vram_before, 3)
-        if (vram_peak is not None and vram_before is not None)
+    vram_delta_bytes = (
+        (vram_peak_bytes - vram_before_bytes)
+        if (vram_peak_bytes is not None and vram_before_bytes is not None)
         else None
     )
     print(
         f">>> SCORE: {passed}/{graded} graded ({passed / max(graded, 1) * 100:.1f}%, {skipped} skipped) | "
         f"non_long={nl_s:.1f}s ({nl_tps} t/s) | gpu={sampler.card_name} "
-        f"vram_peak={vram_peak} GiB vram_after={vram_after} GiB"
-        + (f" (delta={vram_delta} GiB)" if vram_delta is not None else ""),
+        f"vram_peak={bytes_to_gib(vram_peak_bytes)} GiB vram_after={bytes_to_gib(vram_after_bytes)} GiB"
+        + (f" (delta={bytes_to_gib(vram_delta_bytes)} GiB)" if vram_delta_bytes is not None else ""),
         flush=True,
     )
     return {
@@ -1308,11 +1528,15 @@ def run_eval(
         "model_id": model_id,
         "exec_mode": exec_cfg.mode,
         "gpu_card": sampler.card_name,
-        "vram_before_gib": vram_before,
-        "vram_ready_gib": vram_ready,
-        "vram_peak_gib": vram_peak,
-        "vram_after_gib": vram_after,
-        "vram_delta_gib": vram_delta,
+        "vram_before_bytes": vram_before_bytes,
+        "vram_ready_bytes": vram_ready_bytes,
+        "vram_peak_bytes": vram_peak_bytes,
+        "vram_after_bytes": vram_after_bytes,
+        "vram_before_gib": bytes_to_gib(vram_before_bytes),
+        "vram_ready_gib": bytes_to_gib(vram_ready_bytes),
+        "vram_peak_gib": bytes_to_gib(vram_peak_bytes),
+        "vram_after_gib": bytes_to_gib(vram_after_bytes),
+        "vram_delta_gib": bytes_to_gib(vram_delta_bytes),
         "vram_samples": sampler.samples,
         "passed": passed,
         "failed": failed,
@@ -1347,8 +1571,8 @@ def main():
         action="store_true",
         help="Required confirmation flag when explicitly requesting --exec-mode unsafe-host",
     )
-    ap.add_argument("--gpu-card", default=None, help="Target DRM card (e.g. card1; defaults to GPU_CARD / ROCR_VISIBLE_DEVICES)")
-    ap.add_argument("--max-vram-gib", type=float, default=0.0, help="Optional hard ceiling on continuous sysfs VRAM peak (GiB)")
+    ap.add_argument("--gpu-card", default=None, help="Target DRM card (e.g. card1; required on multi-GPU when --max-vram-gib > 0)")
+    ap.add_argument("--max-vram-gib", type=float, default=0.0, help="Optional hard byte-exact ceiling on continuous sysfs VRAM peak (GiB)")
     ap.add_argument("--no-effort", action="store_true", help="Omit reasoning_effort from chat requests")
     ap.add_argument("--effort", help="Override reasoning_effort for all tasks (e.g. low, medium)")
     ap.add_argument("--max-tokens-floor", type=int, default=0, help="Raise max_tokens floor for all tasks")
@@ -1395,7 +1619,10 @@ def main():
     else:
         port = parse_preset_port(args.preset)
         url = f"http://127.0.0.1:{port}"
-        vram_before = read_vram_gib(card_spec=args.gpu_card, require=(args.max_vram_gib > 0))
+        try:
+            vram_before_bytes = read_vram_bytes(card_spec=args.gpu_card, require=(args.max_vram_gib > 0))
+        except RuntimeError as e:
+            raise SystemExit(f"VRAM monitoring failed: {e}") from e
         env = os.environ.copy()
         env["CHECK"] = "0"
         if env.get("USE_DOCKER", "0") != "1":
@@ -1405,7 +1632,7 @@ def main():
             model_id = args.model or detect_model_id(url)
             res = run_eval(
                 url, model_id, selected, not args.no_effort, args.effort,
-                vram_before, exec_cfg, args.gpu_card, args.max_vram_gib,
+                vram_before_bytes, exec_cfg, args.gpu_card, args.max_vram_gib,
             )
         finally:
             subprocess.run([str(ROOT / "run.sh"), "stop"], cwd=ROOT, env=env,

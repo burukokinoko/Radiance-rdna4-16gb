@@ -12,27 +12,106 @@ python3 tools/bench_quality.py --selftest
 python3 tools/bench_kld.py --selftest
 python3 tools/bench_16gb.py --help >/dev/null
 
-# Verify run.sh refuses invalid / stale PIDs (0, 1, reused/wrong exe) without signalling anything
-# and without touching any real Docker container.
 tmp_run=$(mktemp -d)
 trap 'rm -rf "$tmp_run"' EXIT
-mkdir -p "$tmp_run/bin"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp_run/bin/docker"
-chmod +x "$tmp_run/bin/docker"
-printf '0\t12345\t/bin/true\n' >"$tmp_run/server.state"
-if PATH="$tmp_run/bin:$PATH" RUN_DIR="$tmp_run" ./run.sh stop >/dev/null 2>&1; then
-    echo "FAIL: run.sh stop unexpectedly succeeded on PID 0" >&2
+
+# 1) Verify BUILD_DIR rejects "." and ".." across all scripts.
+for bad_bd in "." ".."; do
+    if BUILD_DIR="$bad_bd" ./run.sh stop >/dev/null 2>&1; then
+        echo "FAIL: run.sh accepted BUILD_DIR=$bad_bd" >&2; exit 1
+    fi
+    if BUILD_DIR="$bad_bd" ./tools/build.sh configure >/dev/null 2>&1; then
+        echo "FAIL: build.sh accepted BUILD_DIR=$bad_bd" >&2; exit 1
+    fi
+    if BUILD_DIR="$bad_bd" ./tools/test.sh >/dev/null 2>&1; then
+        echo "FAIL: test.sh accepted BUILD_DIR=$bad_bd" >&2; exit 1
+    fi
+    if BUILD_DIR="$bad_bd" python3 tools/bench_16gb.py --help >/dev/null 2>&1; then
+        echo "FAIL: bench_16gb.py accepted BUILD_DIR=$bad_bd" >&2; exit 1
+    fi
+    if BUILD_DIR="$bad_bd" python3 tools/bench_kld.py --help >/dev/null 2>&1; then
+        echo "FAIL: bench_kld.py accepted BUILD_DIR=$bad_bd" >&2; exit 1
+    fi
+done
+
+# 2) Verify symlink RUN_DIR is rejected without mutating target permissions, and `help` never touches RUN_DIR.
+mkdir -m 755 "$tmp_run/real_target"
+ln -s "$tmp_run/real_target" "$tmp_run/sym_run"
+RUN_DIR="$tmp_run/sym_run" ./run.sh help >/dev/null
+if [[ $(stat -c '%a' "$tmp_run/real_target") != 755 ]]; then
+    echo "FAIL: run.sh help mutated symlink RUN_DIR target permissions" >&2; exit 1
+fi
+if RUN_DIR="$tmp_run/sym_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop accepted symlink RUN_DIR" >&2; exit 1
+fi
+if [[ $(stat -c '%a' "$tmp_run/real_target") != 755 ]]; then
+    echo "FAIL: run.sh stop mutated symlink RUN_DIR target permissions" >&2; exit 1
+fi
+
+# 3) Verify run.sh refuses invalid / stale PIDs (0, 1, mismatched exe/ticks) without signalling anything.
+mkdir -m 700 "$tmp_run/pid_run"
+printf '0\t12345\t/bin/true\n' >"$tmp_run/pid_run/server.state"
+if RUN_DIR="$tmp_run/pid_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop unexpectedly succeeded on PID 0" >&2; exit 1
+fi
+printf '1\t1\t/sbin/init\n' >"$tmp_run/pid_run/server.state"
+if RUN_DIR="$tmp_run/pid_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop unexpectedly succeeded on PID 1" >&2; exit 1
+fi
+printf '%s\t0\t/nonexistent/radiance\n' "$$" >"$tmp_run/pid_run/server.state"
+if RUN_DIR="$tmp_run/pid_run" ./run.sh stop >/dev/null 2>&1; then
+    echo "FAIL: run.sh stop unexpectedly succeeded on mismatched exe/ticks" >&2; exit 1
+fi
+
+# 4) Delayed-exec regression test for run.sh BACKGROUND=1:
+#    A 150 ms delay before execve into the target ELF must record the ELF (not bash), start cleanly,
+#    and stop that exact process cleanly with no orphan surviving.
+mock_repo="$tmp_run/mock_repo"
+mkdir -p "$mock_repo/configs" "$mock_repo/radiance/build-hip/bin" "$mock_repo/radiance/build-hip/radiance_home" \
+         "$mock_repo/radiance/deploy/chat-templates" "$tmp_run/mock_bin"
+cp run.sh "$mock_repo/run.sh"
+cp configs/muse-i4r-256k.yaml "$mock_repo/configs/"
+cp radiance/deploy/chat-templates/muse-glimmer-1.5-chat-template.jinja "$mock_repo/radiance/deploy/chat-templates/"
+cp "$(command -v sleep)" "$mock_repo/radiance/build-hip/bin/radiance"
+: >"$tmp_run/dummy.rad"
+cat >"$tmp_run/mock_bin/nohup" <<'SH'
+#!/usr/bin/env bash
+bin=$1
+sleep 0.15
+exec "$bin" 30
+SH
+cat >"$tmp_run/mock_bin/curl" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+cat >"$tmp_run/mock_bin/ss" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+chmod +x "$tmp_run/mock_bin/nohup" "$tmp_run/mock_bin/curl" "$tmp_run/mock_bin/ss" "$mock_repo/run.sh"
+mkdir -m 700 "$tmp_run/exec_run"
+PATH="$tmp_run/mock_bin:$PATH" RUN_DIR="$tmp_run/exec_run" BACKGROUND=1 \
+    MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null
+IFS=$'\t' read -r m_pid m_ticks m_exe <"$tmp_run/exec_run/server.state"
+want_exe=$(readlink -f "$mock_repo/radiance/build-hip/bin/radiance")
+if [[ $m_exe != "$want_exe" ]]; then
+    echo "FAIL: delayed exec recorded wrong exe: got=$m_exe want=$want_exe" >&2
+    kill -9 "$m_pid" >/dev/null 2>&1 || true
     exit 1
 fi
-printf '1\t1\t/sbin/init\n' >"$tmp_run/server.state"
-if PATH="$tmp_run/bin:$PATH" RUN_DIR="$tmp_run" ./run.sh stop >/dev/null 2>&1; then
-    echo "FAIL: run.sh stop unexpectedly succeeded on PID 1" >&2
-    exit 1
+RUN_DIR="$tmp_run/exec_run" "$mock_repo/run.sh" stop
+if [[ -r /proc/$m_pid/stat ]]; then
+    raw_st=$(<"/proc/$m_pid/stat")
+    rest_st=${raw_st##*) }
+    read -r pstate _ <<< "$rest_st"
+    if [[ $pstate != Z && $pstate != X ]]; then
+        echo "FAIL: delayed exec child pid $m_pid still alive (state=$pstate) after stop" >&2
+        kill -9 "$m_pid" >/dev/null 2>&1 || true
+        exit 1
+    fi
 fi
-printf '%s\t0\t/nonexistent/radiance\n' "$$" >"$tmp_run/server.state"
-if PATH="$tmp_run/bin:$PATH" RUN_DIR="$tmp_run" ./run.sh stop >/dev/null 2>&1; then
-    echo "FAIL: run.sh stop unexpectedly succeeded on mismatched exe/ticks" >&2
-    exit 1
+if [[ -e $tmp_run/exec_run/server.state ]]; then
+    echo "FAIL: server.state not removed after clean stop" >&2; exit 1
 fi
 
 python3 - <<'PY'
@@ -66,5 +145,5 @@ for path in configs:
             raise SystemExit(f"{path}: 16 GB presets must use i4r or i6r KV cache ({mid})")
         if "media-cache-mib" in m:
             raise SystemExit(f"{path}: unsupported key media-cache-mib in upstream v2.12.1 ({mid})")
-print(f"OK: Bash, Python, PID guard, {len(configs)} 16GB YAML configs")
+print(f"OK: Bash, Python, BUILD_DIR/RUN_DIR/PID/delayed-exec guards, {len(configs)} 16GB YAML configs")
 PY

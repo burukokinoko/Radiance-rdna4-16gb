@@ -105,7 +105,7 @@ R9700 `gfx1201`・16 GB ハード上限下で、`max-num-batched-tokens: 1024`, 
 
 #### 8K 長文の確率分布忠実度
 
-未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、`kld-top=256`（上位 256 トークンと残余一括による KL 下限、`radiance/docs/TOOLS.md` 参照）で 3 文書・14,993 ポジション（日本語 3K / C++ 3K / 混合 7K = スライディング窓 2,048 の 3.5 倍）を評価しました。
+未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、`format=radiance-kld-top-1`・`kld-top=256`（上位 256 トークンと残余一括による KL 下限、`radiance/docs/TOOLS.md` 参照）で固定 3 文書コーパス（`corpus_fnv1a64=1374c310bfda9d67`、入力 14,996 トークン / 採点 14,993 ポジション: 日本語 4,405 / C++ 3,456 / 混合 7,132 = スライディング窓 2,048 の 3.5 倍）を評価しました。
 
 | 構成 | Radiance 使用 VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 一致率 ↑ | PPL (基準 `4.9252`) |
 |---|---:|---:|---:|---:|---:|
@@ -181,7 +181,7 @@ mkdir -p ~/.local/share/radiance/rad/muse-glimmer-1.5
 
 #### 方法 A: ROCm 開発イメージで `USE_DOCKER=1` を使う
 
-ネイティブ実行は `radiance/build-hip`、`USE_DOCKER=1` は `radiance/build-hip-docker` へ別々にビルドするため、切替時に CMake パスが衝突しません。
+ネイティブ実行は `radiance/build-hip`、`USE_DOCKER=1` は `radiance/build-hip-docker` へ別々にビルドするため、切替時に CMake パスが衝突しません（旧手順で Docker ビルドした `radiance/build-hip` から移行する場合は `USE_DOCKER=1 ./tools/build.sh configure` で再構成するか `BUILD_DIR=build-hip` を指定します）。
 
 ```bash
 USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
@@ -228,9 +228,12 @@ python3 tools/bench_quality.py --preset muse-i4r-256k --exec-mode docker --exec-
 # 起動済みの OpenAI 互換サーバーに対して実行する場合（既定はコード実行 4 問をスキップ）:
 # python3 tools/bench_quality.py --url http://127.0.0.1:8071
 
-# 3) 8K 長文 KL ダイバージェンス（未量子化 BF16 比較、既定 --kld-top 256 は KL 下限、--corpus で入力固定可）
+# 3) 8K 長文 KL ダイバージェンス（未量子化 BF16 比較、既定 --kld-top 256 は KL 下限）
+#    --corpus 省略時は現在のリポジトリ文書から 3 文書を自動生成するため、版をまたいで固定比較する場合は --corpus を指定します。
 python3 tools/bench_kld.py --selftest             # kld.json とコーパス記録のオフライン検証
 python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k --layer-offload
+# 固定 JSONL コーパスを指定する場合:
+# python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k --corpus ./my_corpus_8k.jsonl --layer-offload
 python3 tools/bench_kld.py eval --ref-dir ./kld_ref_8k --kv bf16 i6r i4r --out kld8k_summary.json
 ```
 

@@ -14,8 +14,9 @@ Usage:
   # 0) Verify reference metadata & parsing logic without a GPU:
   python3 tools/bench_kld.py --selftest
 
-  # 1) Record a BF16 reference (bf16 KV, max-model-len 8192):
-  python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k --layer-offload
+  # 1) Record a BF16 reference (bf16 KV, max-model-len 8192; pass --corpus to pin input across commits):
+  python3 tools/bench_kld.py record --model /path/to/Muse-Glimmer-1.5-30B --ref-dir ./kld_ref_8k \
+    --corpus ./kld_corpus_8k.jsonl --layer-offload
 
   # 2) Evaluate quantized .rad across KV cache dtypes against the recorded reference:
   python3 tools/bench_kld.py eval --ref-dir ./kld_ref_8k --kv bf16 i6r i4r --out kld8k_summary.json
@@ -33,9 +34,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 USE_DOCKER = os.environ.get("USE_DOCKER", "0") == "1"
 BUILD_DIR_NAME = os.environ.get("BUILD_DIR", "build-hip-docker" if USE_DOCKER else "build-hip")
-if not re.fullmatch(r"[A-Za-z0-9._-]+", BUILD_DIR_NAME):
+if not re.fullmatch(r"[A-Za-z0-9._-]+", BUILD_DIR_NAME) or BUILD_DIR_NAME in (".", ".."):
     raise SystemExit(f"Invalid BUILD_DIR: {BUILD_DIR_NAME!r}")
-BUILD = ROOT / "radiance" / BUILD_DIR_NAME
+BUILD = (ROOT / "radiance" / BUILD_DIR_NAME).resolve()
+if BUILD.parent != (ROOT / "radiance").resolve():
+    raise SystemExit(f"BUILD_DIR escapes radiance/: {BUILD_DIR_NAME!r}")
 DEV_IMAGE = os.environ.get("DOCKER_IMAGE", "rocm/dev-ubuntu-24.04")
 RAD_DIR = Path(os.environ.get("RAD_DIR", str(Path.home() / ".local/share/radiance")))
 MODEL_FILENAME = "muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad"
