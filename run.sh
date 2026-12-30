@@ -25,6 +25,7 @@ Environment variables:
   RAD_DIR           Radiance data root (default: $HOME/.local/share/radiance)
   BUILD_DIR         Build directory name inside radiance/ (default: build-hip / build-hip-docker)
   RUN_DIR           Per-user runtime state/log dir (default: $XDG_RUNTIME_DIR/radiance-16gb)
+  PORT              Override listening port (default: 8071 from preset YAML)
   VRAM_CAP_MIB      Force a hard VRAM budget in MiB (e.g. VRAM_CAP_MIB=14336 on a 32 GB GPU)
   CHECKPOINT_SLOTS  Override prefix-cache checkpoint slots in host RAM (N or auto; 0 VRAM cost)
   BACKGROUND=1      Start native server in background and wait for /health
@@ -344,18 +345,25 @@ tmp_cfg=
 cleanup_tmp() { rm -f ${tmp_cfg:+"$tmp_cfg"}; }
 trap cleanup_tmp EXIT
 
+if [[ -n ${PORT:-} ]]; then
+    [[ $PORT =~ ^[1-9][0-9]*$ ]] && (( PORT >= 1 && PORT <= 65535 )) || fail 'PORT must be an integer between 1 and 65535'
+    port=$PORT
+fi
 if [[ -n ${VRAM_CAP_MIB:-} ]]; then
     [[ $VRAM_CAP_MIB =~ ^[0-9]+$ ]] || fail 'VRAM_CAP_MIB must be an integer (MiB)'
 fi
 if [[ -n ${CHECKPOINT_SLOTS:-} ]]; then
     [[ $CHECKPOINT_SLOTS =~ ^(auto|0|[1-9][0-9]*)$ ]] || fail 'CHECKPOINT_SLOTS must be "auto" or a non-negative integer'
 fi
-if [[ -n ${VRAM_CAP_MIB:-} || -n ${CHECKPOINT_SLOTS:-} ]]; then
+if [[ -n ${PORT:-} || -n ${VRAM_CAP_MIB:-} || -n ${CHECKPOINT_SLOTS:-} ]]; then
     tmp_cfg=$(mktemp "$run_dir/override-XXXXXX.yaml")
-    python3 - "$cfg_src" "$tmp_cfg" "${VRAM_CAP_MIB:-}" "${CHECKPOINT_SLOTS:-}" <<'PY'
+    python3 - "$cfg_src" "$tmp_cfg" "${VRAM_CAP_MIB:-}" "${CHECKPOINT_SLOTS:-}" "${PORT:-}" <<'PY'
 import sys, yaml
-src, dst, cap, ckpt = sys.argv[1:5]
+src, dst, cap, ckpt, port_ov = sys.argv[1:6]
 data = yaml.safe_load(open(src))
+if port_ov:
+    srv = data.setdefault("server", {})
+    srv["port"] = int(port_ov)
 if cap:
     mem = data.setdefault("memory", {})
     mem.pop("gpu-headroom-mib", None)

@@ -15,6 +15,99 @@ A fork of **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 |---|---|---:|---:|---|
 | **Muse Glimmer 1.5 30B** | `IQ4R-S-V4 + 5-bit IQR lm_head + int8 vision + DFlash2` | 256K–512K | `12.54–13.67 GiB` | **Verified** (`muse-*` presets) |
 
+---
+
+## Quick Start
+
+### 1. Download a Quantized `.rad` Model
+
+For Muse Glimmer 1.5 30B, download `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad` (`16.17 GiB`) from Hugging Face ([`kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb`](https://huggingface.co/kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb)) — or convert it yourself with `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` (see [`model-release/README.md`](model-release/README.md)):
+
+```bash
+# Download into the default auto-discovery path (or pass MODEL_PATH=/path/to/file.rad)
+SUMS="$PWD/model-release/SHA256SUMS"
+uvx --from huggingface_hub hf download \
+  kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb \
+  muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad \
+  --local-dir ~/.local/share/radiance/rad/muse-glimmer-1.5
+(cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
+```
+
+### 2. Native ROCm (Default)
+
+**Prerequisites**: Linux with AMD ROCm (RDNA4 support, e.g., ROCm 6.4+ / 7.x; **verified only on Ubuntu 24.04 LTS / ROCm 10.0**), `cmake >= 3.21`, `ninja`, `gcc`/`g++` (C++20), `python3` + `pyyaml`, and optional FFmpeg dev headers (`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`) for image/video inputs.
+
+```bash
+# Static check of scripts and configs
+./tools/check.sh
+
+# Configure and build (auto-detects your attached RDNA4 GPU by default)
+./tools/build.sh configure
+./tools/build.sh
+
+# Or target RX 9060 XT (gfx1200) / both RDNA4 targets explicitly:
+# GPU_TARGETS=gfx1200 ./tools/build.sh configure
+# GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
+
+# Run 14 CTest suites (--no-tests=error) + focused r4d_selftest GPU kernel checks
+./tools/test.sh
+# Run the full ~15-minute r4d_selftest GPU suite as well:
+# ./tools/test.sh --full-gpu
+
+# Start the OpenAI-compatible server on http://127.0.0.1:8071/v1
+./run.sh muse-i4r-256k          # Desktop-friendly 16 GB preset (12.83 GiB Radiance VRAM)
+# ./run.sh muse-i6r-256k        # Near-BF16 accuracy 256K preset (13.27 GiB Radiance VRAM)
+# ./run.sh muse-i4r-512k        # 512K long-context preset (13.67 GiB Radiance VRAM)
+# ./run.sh muse-i4r-512k-d0     # Minimum VRAM preset, DFlash2 OFF (12.54 GiB Radiance VRAM)
+
+# To use a different port (default: 8071):
+# PORT=8080 ./run.sh muse-i4r-256k
+
+# Run the full end-to-end smoke suite (math, 4.7K prefix reuse, tool calling, video)
+./tools/smoke.sh muse-i4r-256k
+```
+
+Useful environment variables for `./run.sh`:
+- `PORT=8080`: Override the listening port (default: `8071`; you can also change `server.port` permanently in `configs/<preset>.yaml`. Supported by both native ROCm / `USE_DOCKER=1` and `./tools/smoke.sh`).
+- `MODEL_PATH=/path/to/model.rad`: Override model location directly.
+- `RAD_DIR=/path/to/radiance`: Override the default `$HOME/.local/share/radiance` root.
+- `VRAM_CAP_MIB=14336`: Enforce a hard VRAM ceiling (useful for simulating 16 GB on 24/32 GB cards).
+- `CHECKPOINT_SLOTS=16` (or `auto`): Override prefix-cache sliding-window checkpoint slots in pinned host RAM (~20–41 MiB/slot, 0 VRAM cost; helpful for subagents or alternating multi-session workloads).
+- `BACKGROUND=1`: Run native server in background (manage with `./run.sh logs` and `./run.sh stop`).
+- `CHECK=1`: Print resolved model/template paths without starting the server.
+
+### 3. Docker (Optional)
+
+#### Option A: Using a ROCm dev image with `USE_DOCKER=1`
+
+If you prefer building and running via a ROCm dev container (e.g. `rocm/dev-ubuntu-24.04` or a custom ROCm image). Native builds use `radiance/build-hip` and `USE_DOCKER=1` builds into `radiance/build-hip-docker` separately so CMake paths never collide (if upgrading from an older Docker build in `radiance/build-hip`, re-run `USE_DOCKER=1 ./tools/build.sh configure` or pass `BUILD_DIR=build-hip`):
+
+```bash
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 JOBS=8 ./tools/build.sh
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./tools/test.sh
+
+# Launch detached container & test (add PORT=8080 to change the listening port)
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./run.sh muse-i4r-256k
+USE_DOCKER=1 ./run.sh logs
+USE_DOCKER=1 ./run.sh stop
+
+# End-to-end smoke with VRAM cap simulation (e.g. on R9700)
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 VRAM_CAP_MIB=14336 MAX_VRAM_GIB=14.0 ./tools/smoke.sh muse-i4r-256k
+```
+
+#### Option B: Building a standalone runtime image via upstream `radiance/Dockerfile`
+
+```bash
+docker buildx build -f radiance/Dockerfile \
+  --build-arg GPU_TARGETS="gfx1200;gfx1201" \
+  --build-arg JOBS=8 \
+  -t radiance-16gb:latest \
+  radiance
+```
+
+---
+
 ## Highlights
 
 - **Minimal diff over upstream Radiance**: Based on **`radiance v2.12.1`**, modifying only the 42 engine files required for 16 GB VRAM reductions, `i6r`/`i4r` rotated KV cache, and Muse Glimmer 1.5 RDNA4 acceleration.
@@ -29,7 +122,7 @@ A fork of **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 - **Native ROCm by default, Docker optional**: Build, test, and serve directly on native Linux ROCm (`/opt/rocm`), or opt into Docker with `USE_DOCKER=1` / `radiance/Dockerfile`.
 
 > **Verification Environment Note**  
-> Runtime checks and all VRAM, speed, and quality measurements below have been verified only on **Ubuntu 24.04 LTS** with an **AMD Radeon AI PRO R9700 (32 GB, `gfx1201`)**, using Radiance's `--gpu-memory-mib` hard cap (`14336` / `14848` / `15360 MiB`) and live `sysfs` VRAM ceiling assertions (`MAX_VRAM_GIB`). Real-hardware reports on **RX 9060 XT 16 GB (`gfx1200`)**, **RX 9070 / 9070 XT (`gfx1201`)**, and other Linux distributions are very welcome!
+> Runtime checks and all VRAM, speed, and quality measurements below have been verified only on **Ubuntu 24.04 LTS / ROCm 10.0** with an **AMD Radeon AI PRO R9700 (32 GB, `gfx1201`)**, using Radiance's `--gpu-memory-mib` hard cap (`14336` / `14848` / `15360 MiB`) and live `sysfs` VRAM ceiling assertions (`MAX_VRAM_GIB`). Real-hardware reports on **RX 9060 XT 16 GB (`gfx1200`)**, **RX 9070 / 9070 XT (`gfx1201`)**, other ROCm versions, and other Linux distributions are very welcome!
 
 ---
 
@@ -69,7 +162,7 @@ A fork of **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 
 Measured with a `0.84 GiB` desktop GUI baseline (`Radiance VRAM` = VRAM used by the Radiance process alone, excluding OS/GUI):
 
-| Preset | Context | KV | DFlash2 | `weights` | `arena+scratch` | `vram_kv` | Radiance VRAM | Total GPU (`sysfs`, incl. GUI) | 16 GB Headroom (incl. GUI) |
+| Preset | Context | KV | DFlash2 | `weights` | `arena+scratch` | `vram_kv` | Radiance VRAM | Total GPU (`sysfs`, incl. GUI) | 16 GB Free (incl. GUI) |
 |---|---:|:---:|:---:|---:|---:|---:|---:|---:|---:|
 | *(Pre-optimization, same `.rad`)* | 256K | `i4r` | ON | `11.97 GiB` | `1.44 GiB` | `920 MiB` | `14.84 GiB` | `15.75 GiB` | `0.25 GiB` |
 | `muse-i4r-256k` | 256K (100%) | `i4r` | ON (`share`) | `11.25 GiB` | `258 MiB` | `920 MiB` | **`12.83 GiB`** | **`13.68 GiB`** | **`2.32 GiB`** |
@@ -121,93 +214,6 @@ Evaluated against the unquantized 56 GB `meta-models/Muse-Glimmer-1.5-30B` (`bf1
 | **`muse-i6r-256k` (cap 14.5G)** | `13.23 GiB` | **18/18 (100%)** | **`72.2 s`** (`170.2 t/s`) | 100% first pass; byte-identical to BF16 on `json_invoice` & `long_4k` |
 | **`muse-i4r-256k` (cap 14.0G)** | **`12.81 GiB`** | **18/18 (100%)** | `73.6 s` (`167.0 t/s`) | 100% first pass; byte-identical to BF16 on `json_invoice` & `long_4k` |
 | **Unquantized BF16** *(4-task spot check)* | `30.60 GiB` + RAM | 4/4 (100%) | `~1.05 t/s` *(offloaded)* | Reference oracle (`json_invoice`, `tool_nested`, `ja_tech_trans`, `long_4k`) |
-
----
-
-## Quick Start
-
-### 1. Download a Quantized `.rad` Model
-
-For Muse Glimmer 1.5 30B, download `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad` (`16.17 GiB`) from Hugging Face ([`kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb`](https://huggingface.co/kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb)) — or convert it yourself with `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` (see [`model-release/README.md`](model-release/README.md)):
-
-```bash
-# Download into the default auto-discovery path (or pass MODEL_PATH=/path/to/file.rad)
-SUMS="$PWD/model-release/SHA256SUMS"
-uvx --from huggingface_hub hf download \
-  kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb \
-  muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad \
-  --local-dir ~/.local/share/radiance/rad/muse-glimmer-1.5
-(cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
-```
-
-### 2. Native ROCm (Default)
-
-**Prerequisites**: Linux with AMD ROCm (verified only on **Ubuntu 24.04 LTS**; RDNA4 support, e.g., ROCm 6.4+ / 7.x), `cmake >= 3.21`, `ninja`, `gcc`/`g++` (C++20), `python3` + `pyyaml`, and optional FFmpeg dev headers (`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`) for image/video inputs.
-
-```bash
-# Static check of scripts and configs
-./tools/check.sh
-
-# Configure and build (auto-detects your attached RDNA4 GPU by default)
-./tools/build.sh configure
-./tools/build.sh
-
-# Or target RX 9060 XT (gfx1200) / both RDNA4 targets explicitly:
-# GPU_TARGETS=gfx1200 ./tools/build.sh configure
-# GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
-
-# Run 14 CTest suites (--no-tests=error) + focused r4d_selftest GPU kernel checks
-./tools/test.sh
-# Run the full ~15-minute r4d_selftest GPU suite as well:
-# ./tools/test.sh --full-gpu
-
-# Start the OpenAI-compatible server on http://127.0.0.1:8071/v1
-./run.sh muse-i4r-256k          # Desktop-friendly 16 GB preset (12.83 GiB Radiance VRAM)
-# ./run.sh muse-i6r-256k        # Near-BF16 accuracy 256K preset (13.27 GiB Radiance VRAM)
-# ./run.sh muse-i4r-512k        # 512K long-context preset (13.67 GiB Radiance VRAM)
-# ./run.sh muse-i4r-512k-d0     # Minimum VRAM preset, DFlash2 OFF (12.54 GiB Radiance VRAM)
-
-# Run the full end-to-end smoke suite (math, 4.7K prefix reuse, tool calling, video)
-./tools/smoke.sh muse-i4r-256k
-```
-
-Useful environment variables for `./run.sh`:
-- `MODEL_PATH=/path/to/model.rad`: Override model location directly.
-- `RAD_DIR=/path/to/radiance`: Override the default `$HOME/.local/share/radiance` root.
-- `VRAM_CAP_MIB=14336`: Enforce a hard VRAM ceiling (useful for simulating 16 GB on 24/32 GB cards).
-- `CHECKPOINT_SLOTS=16` (or `auto`): Override prefix-cache sliding-window checkpoint slots in pinned host RAM (~20–41 MiB/slot, 0 VRAM cost; helpful for subagents or alternating multi-session workloads).
-- `BACKGROUND=1`: Run native server in background (manage with `./run.sh logs` and `./run.sh stop`).
-- `CHECK=1`: Print resolved model/template paths without starting the server.
-
-### 3. Docker (Optional)
-
-#### Option A: Using a ROCm dev image with `USE_DOCKER=1`
-
-If you prefer building and running via a ROCm dev container (e.g. `rocm/dev-ubuntu-24.04` or a custom ROCm image). Native builds use `radiance/build-hip` and `USE_DOCKER=1` builds into `radiance/build-hip-docker` separately so CMake paths never collide (if upgrading from an older Docker build in `radiance/build-hip`, re-run `USE_DOCKER=1 ./tools/build.sh configure` or pass `BUILD_DIR=build-hip`):
-
-```bash
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 JOBS=8 ./tools/build.sh
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./tools/test.sh
-
-# Launch detached container & test
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./run.sh muse-i4r-256k
-USE_DOCKER=1 ./run.sh logs
-USE_DOCKER=1 ./run.sh stop
-
-# End-to-end smoke with VRAM cap simulation (e.g. on R9700)
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 VRAM_CAP_MIB=14336 MAX_VRAM_GIB=14.0 ./tools/smoke.sh muse-i4r-256k
-```
-
-#### Option B: Building a standalone runtime image via upstream `radiance/Dockerfile`
-
-```bash
-docker buildx build -f radiance/Dockerfile \
-  --build-arg GPU_TARGETS="gfx1200;gfx1201" \
-  --build-arg JOBS=8 \
-  -t radiance-16gb:latest \
-  radiance
-```
 
 ---
 

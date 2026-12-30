@@ -48,7 +48,11 @@ else
 fi
 started=1
 
-port=$(awk '$1=="port:" {print $2; exit}' "configs/$preset.yaml")
+if [[ -n ${PORT:-} ]]; then
+    port=$PORT
+else
+    port=$(awk '$1=="port:" {print $2; exit}' "configs/$preset.yaml")
+fi
 smoke_args=("$port" --expect-model muse-glimmer-1.5 --max-vram-gib "$max_vram")
 if [[ -n $gpu_card ]]; then
     smoke_args+=(--gpu-card "$gpu_card")

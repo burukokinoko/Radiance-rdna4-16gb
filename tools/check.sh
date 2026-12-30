@@ -90,14 +90,25 @@ exit 0
 SH
 chmod +x "$tmp_run/mock_bin/nohup" "$tmp_run/mock_bin/curl" "$tmp_run/mock_bin/ss" "$mock_repo/run.sh"
 mkdir -m 700 "$tmp_run/exec_run"
-# 4a) Reject invalid CHECKPOINT_SLOTS values cleanly before launching.
+# 4a) Reject invalid PORT and CHECKPOINT_SLOTS values cleanly before launching.
+for bad_port in "0" "65536" "-1" "08080" "abc"; do
+    if RUN_DIR="$tmp_run/exec_run" CHECK=1 PORT="$bad_port" \
+        MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null 2>&1; then
+        echo "FAIL: run.sh accepted invalid PORT=$bad_port" >&2; exit 1
+    fi
+done
 for bad_ckpt in "-1" "foo" "16.5" "01" "99999999999999999999999"; do
     if RUN_DIR="$tmp_run/exec_run" CHECK=1 CHECKPOINT_SLOTS="$bad_ckpt" \
         MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null 2>&1; then
         echo "FAIL: run.sh accepted invalid CHECKPOINT_SLOTS=$bad_ckpt" >&2; exit 1
     fi
 done
-# 4b) Verify CHECK=1 reports overridden CHECKPOINT_SLOTS (int, auto, 0) and cleans up temp YAML.
+# 4b) Verify CHECK=1 reports overridden PORT and CHECKPOINT_SLOTS (int, auto, 0) and cleans up temp YAML.
+port_chk=$(RUN_DIR="$tmp_run/exec_run" CHECK=1 PORT=8080 \
+    MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k)
+if ! grep -Fq "http://127.0.0.1:8080/v1" <<< "$port_chk"; then
+    echo "FAIL: CHECK=1 did not report overridden PORT=8080 (got: $port_chk)" >&2; exit 1
+fi
 for want_ckpt in "16" "auto" "0"; do
     chk_out=$(RUN_DIR="$tmp_run/exec_run" CHECK=1 CHECKPOINT_SLOTS="$want_ckpt" \
         MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k)
@@ -108,13 +119,14 @@ done
 if compgen -G "$tmp_run/exec_run/override-*.yaml" >/dev/null; then
     echo "FAIL: run.sh left behind override-*.yaml after CHECK=1" >&2; exit 1
 fi
-# 4c) Verify combined VRAM_CAP_MIB + CHECKPOINT_SLOTS + delayed-exec start/stop.
+# 4c) Verify combined PORT + VRAM_CAP_MIB + CHECKPOINT_SLOTS + delayed-exec start/stop.
 PATH="$tmp_run/mock_bin:$PATH" RUN_DIR="$tmp_run/exec_run" BACKGROUND=1 \
-    VRAM_CAP_MIB=14336 CHECKPOINT_SLOTS=16 \
+    PORT=8080 VRAM_CAP_MIB=14336 CHECKPOINT_SLOTS=16 \
     MODEL_PATH="$tmp_run/dummy.rad" "$mock_repo/run.sh" muse-i4r-256k >/dev/null
 python3 - "$tmp_run/exec_run/active.yaml" <<'PY'
 import sys, yaml
 cfg = yaml.safe_load(open(sys.argv[1]))
+assert cfg["server"]["port"] == 8080, cfg["server"]
 assert cfg["memory"]["gpu-memory-mib"] == 14336, cfg["memory"]
 assert cfg["models"]["muse-glimmer-1.5"]["checkpoint-slots"] == 16, cfg["models"]
 PY

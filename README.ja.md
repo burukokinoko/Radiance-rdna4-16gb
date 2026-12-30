@@ -15,21 +15,114 @@
 |---|---|---:|---:|---|
 | Muse Glimmer 1.5 30B | `IQ4R-S-V4 + 5-bit IQR lm_head + int8 vision + DFlash2` | 256K〜512K | `12.54〜13.67 GiB` | 検証済み（`muse-*` プリセット） |
 
+---
+
+## 導入手順
+
+### 1. 量子化済み `.rad` モデルの配置
+
+Muse Glimmer 1.5 30B を使う場合、Hugging Face（[`kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb`](https://huggingface.co/kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb)）から `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad`（`16.17 GiB`）を取得して配置します。未量子化（BF16）モデルから自作する手順は [`model-release/README.md`](model-release/README.md) と `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` に記載しています。
+
+```bash
+# 既定の自動探索先へ取得（別パスに置く場合は MODEL_PATH=/path/to/file.rad を指定）
+SUMS="$PWD/model-release/SHA256SUMS"
+uvx --from huggingface_hub hf download \
+  kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb \
+  muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad \
+  --local-dir ~/.local/share/radiance/rad/muse-glimmer-1.5
+(cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
+```
+
+### 2. 標準のネイティブ ROCm 実行
+
+前提環境は RDNA4 対応 ROCm（例: ROCm 6.4+ / 7.x、※テスト済みは **ROCm 10.0** のみ）導入済み Linux（動作確認済みは **Ubuntu 24.04 LTS** のみ）、`cmake >= 3.21`、`ninja`、`gcc`/`g++`（C++20）、`python3` + `pyyaml` です。画像・動画 Vision を使う場合は FFmpeg 開発ヘッダ（`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`）を導入してください。
+
+```bash
+# スクリプト・YAML 設定の静的チェック
+./tools/check.sh
+
+# 構成・ビルド（既定で搭載 RDNA4 GPU を自動検出）
+./tools/build.sh configure
+./tools/build.sh
+
+# RX 9060 XT (gfx1200) 向けや両対応ビルドを明示する場合:
+# GPU_TARGETS=gfx1200 ./tools/build.sh configure
+# GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
+
+# 単体・ランタイム CTest（14 項目）+ 変更カーネル向け r4d_selftest GPU テスト
+./tools/test.sh
+# 全カーネル対象の r4d_selftest（約 15 分）まで実行する場合:
+# ./tools/test.sh --full-gpu
+
+# OpenAI 互換サーバーを起動（既定 http://127.0.0.1:8071/v1）
+./run.sh muse-i4r-256k          # デスクトップ併用向け 16 GB 余裕枠（Radiance 12.83 GiB）
+# ./run.sh muse-i6r-256k        # BF16 に近い精度の 256K バランス枠（Radiance 13.27 GiB）
+# ./run.sh muse-i4r-512k        # 512K 超長文枠（Radiance 13.67 GiB）
+# ./run.sh muse-i4r-512k-d0     # 最小 VRAM 枠・DFlash2 OFF（Radiance 12.54 GiB）
+
+# ポートを変更して起動する場合（既定: 8071）:
+# PORT=8080 ./run.sh muse-i4r-256k
+
+# 総合スモークテスト（四則演算・4.7K prefix 再利用・Tool Calling・動画）
+./tools/smoke.sh muse-i4r-256k
+```
+
+`./run.sh` で動作を切り替える主な環境変数です。
+- `PORT=8080`: 待ち受けポートを変更します（既定 `8071`。恒久的に変えたい場合は `configs/<プリセット>.yaml` の `server.port` を書き換えます。ネイティブ実行・`USE_DOCKER=1`・`./tools/smoke.sh` のいずれでも有効）。
+- `MODEL_PATH=/path/to/model.rad`: `.rad` ファイルのパスを直接指定します。
+- `RAD_DIR=/path/to/radiance`: 既定の `$HOME/.local/share/radiance` を変更します。
+- `VRAM_CAP_MIB=14336`: 大容量 GPU 上で 16 GB 枠をハード上限模擬します。
+- `CHECKPOINT_SLOTS=16`（または `auto`）: Prefix キャッシュのチェックポイントスロット数を上書きします（ピン留めホスト RAM 約 20〜41 MiB/スロット、VRAM 消費なし）。サブエージェントや複数セッションを併用する場合のキャッシュ追い出し対策に使えます。
+- `BACKGROUND=1`: ネイティブ実行をバックグラウンド起動します（`./run.sh logs` / `./run.sh stop` で管理）。
+- `CHECK=1`: 起動せずにモデル・テンプレートの解決パスを確認します。
+
+### 3. オプションの Docker 実行
+
+#### 方法 A: ROCm 開発イメージで `USE_DOCKER=1` を使う
+
+ネイティブ実行は `radiance/build-hip`、`USE_DOCKER=1` は `radiance/build-hip-docker` へ別々にビルドするため、切替時に CMake パスが衝突しません（旧手順で Docker ビルドした `radiance/build-hip` から移行する場合は `USE_DOCKER=1 ./tools/build.sh configure` で再構成するか `BUILD_DIR=build-hip` を指定します）。
+
+```bash
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 JOBS=8 ./tools/build.sh
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./tools/test.sh
+
+# コンテナ起動・ログ・停止（ポート変更時は PORT=8080 を追加）
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./run.sh muse-i4r-256k
+USE_DOCKER=1 ./run.sh logs
+USE_DOCKER=1 ./run.sh stop
+
+# R9700 上での 16 GB ハード上限模擬スモークテスト
+USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 VRAM_CAP_MIB=14336 MAX_VRAM_GIB=14.0 ./tools/smoke.sh muse-i4r-256k
+```
+
+#### 方法 B: 本家 `radiance/Dockerfile` からスタンドアロン実行イメージをビルド
+
+```bash
+docker buildx build -f radiance/Dockerfile \
+  --build-arg GPU_TARGETS="gfx1200;gfx1201" \
+  --build-arg JOBS=8 \
+  -t radiance-16gb:latest \
+  radiance
+```
+
+---
+
 ## 主な特徴
 
 - 最小限の差分: 本家 `radiance v2.12.1` に対し、16 GB 向け省 VRAM 化・`i6r`/`i4r` 回転 KV キャッシュ・Muse Glimmer 1.5 RDNA4 高速化に必要な 42 ファイルのみを変更しています。
 - Muse Glimmer 1.5 30B（同一の量子化済み `.rad` モデル・256K `i4r` KV・DFlash2 ON）では、省 VRAM 最適化前の構成（Radiance 使用 VRAM `14.84 GiB`）から `12.83 GiB`（`-2.01 GiB`）まで削減し、ベンチマークの範囲で出力劣化を抑えています。
-  - 256K `i4r` + DFlash2 ON + Vision: Radiance `12.83 GiB`（GUI `0.84 GiB` 込みの GPU 全体 `13.68 GiB`、16 GB 枠に `2.32 GiB` 残余）
-  - 256K `i6r`（BF16 に近い精度）+ DFlash2 ON + Vision: Radiance `13.27 GiB`（GPU 全体 `14.11 GiB`、`1.89 GiB` 残余）
-  - 512K `i4r` + DFlash2 ON + Vision: Radiance `13.67 GiB`（GPU 全体 `14.52 GiB`、`1.48 GiB` 残余）
-  - 512K `i4r` + DFlash2 OFF + Vision: Radiance `12.54 GiB`（GPU 全体 `13.38 GiB`、`2.62 GiB` 残余）
+  - 256K `i4r` + DFlash2 ON + Vision: Radiance `12.83 GiB`（GUI `0.84 GiB` 込みの GPU 全体 `13.68 GiB`、16 GB 枠に `2.32 GiB` 空き）
+  - 256K `i6r`（BF16 に近い精度）+ DFlash2 ON + Vision: Radiance `13.27 GiB`（GPU 全体 `14.11 GiB`、`1.89 GiB` 空き）
+  - 512K `i4r` + DFlash2 ON + Vision: Radiance `13.67 GiB`（GPU 全体 `14.52 GiB`、`1.48 GiB` 空き）
+  - 512K `i4r` + DFlash2 OFF + Vision: Radiance `12.54 GiB`（GPU 全体 `13.38 GiB`、`2.62 GiB` 空き）
 - 未量子化（BF16、56 GB）と比べた定量・実用ベンチマークで品質を検証しています。
   - 8K 長文 KLD（14,993 トークン、未量子化 BF16 基準）: `i6r` `0.01677`（Top-1 `95.05%`, PPL `+0.08%`）、`i4r` `0.03447`（Top-1 `92.99%`, PPL `+1.91%`）。
   - 自動採点 18 問ベンチマーク（数学/論理・Python 実実行・SQLite3/JSON・Tool Calling・日本語翻訳・4K/32K/120K マルチニードル）: `muse-i6r-256k`（`13.23 GiB`）・`muse-i4r-256k`（`12.81 GiB`）ともに初回 18/18（100%）を達成しました。
 - ネイティブ ROCm 標準 + Docker オプション: Linux ネイティブ ROCm（`/opt/rocm`）でそのままビルド・起動でき、必要に応じて `USE_DOCKER=1` や `radiance/Dockerfile` によるコンテナ実行も選べます。
 
 > **検証環境に関する注記**  
-> 本リポジトリの動作確認および VRAM・速度・品質の実測は **Ubuntu 24.04 LTS** 環境でのみ実施しています。GPU は AMD Radeon AI PRO R9700（32 GB, `gfx1201`）上で Radiance の `--gpu-memory-mib` ハード上限（`14336` / `14848` / `15360 MiB`）と `sysfs` VRAM 上限アサーション（`MAX_VRAM_GIB`）を課して測定したものです。RX 9060 XT 16 GB（`gfx1200`）・RX 9070 / 9070 XT（`gfx1201`）実機や他ディストリビューションでの動作確認報告も歓迎します。
+> 本リポジトリの動作確認および VRAM・速度・品質の実測は **Ubuntu 24.04 LTS / ROCm 10.0** 環境でのみ実施しています。GPU は AMD Radeon AI PRO R9700（32 GB, `gfx1201`）上で Radiance の `--gpu-memory-mib` ハード上限（`14336` / `14848` / `15360 MiB`）と `sysfs` VRAM 上限アサーション（`MAX_VRAM_GIB`）を課して測定したものです。RX 9060 XT 16 GB（`gfx1200`）・RX 9070 / 9070 XT（`gfx1201`）実機や他の ROCm バージョン・ディストリビューションでの動作確認報告も歓迎します。
 
 ---
 
@@ -69,7 +162,7 @@
 
 R9700 上で `VRAM_CAP_MIB` によるハード上限を模擬し、GUI 常駐 VRAM = `0.84 GiB` の環境で測定した実測値です（`Radiance 使用 VRAM` = OS・デスクトップ GUI の常駐分を除いた Radiance プロセスによる増加分）。
 
-| プリセット | コンテキスト | KV | DFlash2 | `weights` | `arena+scratch` | `vram_kv` | Radiance 使用 VRAM | GPU 全体 (GUI 込み, `sysfs`) | 16 GB 残余 (GUI 込み) |
+| プリセット | コンテキスト | KV | DFlash2 | `weights` | `arena+scratch` | `vram_kv` | Radiance 使用 VRAM | GPU 全体 (GUI 込み, `sysfs`) | 16 GB 空き (GUI 込み) |
 |---|---:|:---:|:---:|---:|---:|---:|---:|---:|---:|
 | *(省 VRAM 最適化前・同一 `.rad`)* | 256K | `i4r` | ON | `11.97 GiB` | `1.44 GiB` | `920 MiB` | `14.84 GiB` | `15.75 GiB` | `0.25 GiB` |
 | `muse-i4r-256k` | 256K (100%) | `i4r` | ON (`share`) | `11.25 GiB` | `258 MiB` | `920 MiB` | `12.83 GiB` | `13.68 GiB` | `2.32 GiB` |
@@ -105,7 +198,7 @@ R9700 `gfx1201`・16 GB ハード上限下で、`max-num-batched-tokens: 1024`, 
 
 #### 8K 長文の確率分布忠実度
 
-未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、`format=radiance-kld-top-1`・`kld-top=256`（上位 256 トークンと残余一括による KL 下限、`radiance/docs/TOOLS.md` 参照）で公開前の内部 3 文書コーパス（`corpus_fnv1a64=1374c310bfda9d67`、入力 14,996 トークン / 採点 14,993 ポジション: 日本語 4,405 / C++ 3,456 / 混合 7,132 = スライディング窓 2,048 の 3.5 倍）を評価しました。元の内部コーパス自体は本リポジトリに同梱していないため公表値と同一入力での追試はできません。手元で再現比較を行う場合は `tools/bench_kld.py --corpus` に固定 JSONL を指定してください。
+未量子化（BF16、56 GB）の `meta-models/Muse-Glimmer-1.5-30B`（`bf16` KV）を基準に、`format=radiance-kld-top-1`・`kld-top=256`（上位 256 トークンと残り一括による KL 下限、`radiance/docs/TOOLS.md` 参照）で公開前の内部 3 文書コーパス（`corpus_fnv1a64=1374c310bfda9d67`、入力 14,996 トークン / 採点 14,993 ポジション: 日本語 4,405 / C++ 3,456 / 混合 7,132 = スライディング窓 2,048 の 3.5 倍）を評価しました。元の内部コーパス自体は本リポジトリに同梱していないため公表値と同一入力での追試はできません。手元で再現比較を行う場合は `tools/bench_kld.py --corpus` に固定 JSONL を指定してください。
 
 | 構成 | Radiance 使用 VRAM | Mean KLD ↓ | P99 KLD ↓ | Top-1 一致率 ↑ | PPL (基準 `4.9252`) |
 |---|---:|---:|---:|---:|---:|
@@ -123,93 +216,6 @@ R9700 `gfx1201`・16 GB ハード上限下で、`max-num-batched-tokens: 1024`, 
 | `muse-i6r-256k` (cap 14.5G) | `13.23 GiB` | 18/18 (100%) | `72.2 s` (`170.2 t/s`) | 初回 100% 満点、`json_invoice`・`long_4k` で BF16 と完全一致 |
 | `muse-i4r-256k` (cap 14.0G) | `12.81 GiB` | 18/18 (100%) | `73.6 s` (`167.0 t/s`) | 初回 100% 満点、`json_invoice`・`long_4k` で BF16 と完全一致 |
 | 未量子化 (BF16) *(照合 4 問)* | `30.60 GiB` + RAM | 4/4 (100%) | `~1.05 t/s` *(offload)* | 基準確認（`json_invoice`, `tool_nested`, `ja_tech_trans`, `long_4k`） |
-
----
-
-## 導入手順
-
-### 1. 量子化済み `.rad` モデルの配置
-
-Muse Glimmer 1.5 30B を使う場合、Hugging Face（[`kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb`](https://huggingface.co/kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb)）から `muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad`（`16.17 GiB`）を取得して配置します。未量子化（BF16）モデルから自作する手順は [`model-release/README.md`](model-release/README.md) と `radiance/data/recipes/museglimmer-1.5-30b-iq4r-s-v4-lm5-df2.recipe` に記載しています。
-
-```bash
-# 既定の自動探索先へ取得（別パスに置く場合は MODEL_PATH=/path/to/file.rad を指定）
-SUMS="$PWD/model-release/SHA256SUMS"
-uvx --from huggingface_hub hf download \
-  kawa61162240/Muse-Glimmer-1.5-30B-IQ4R-radiance-16gb \
-  muse-glimmer-1.5-30b-iq4r-s-v4-lm5-df2.rad \
-  --local-dir ~/.local/share/radiance/rad/muse-glimmer-1.5
-(cd ~/.local/share/radiance/rad/muse-glimmer-1.5 && sha256sum -c "$SUMS")
-```
-
-### 2. 標準のネイティブ ROCm 実行
-
-前提環境は RDNA4 対応 ROCm（例: ROCm 6.4+ / 7.x）導入済み Linux（動作確認済みは **Ubuntu 24.04 LTS** のみ）、`cmake >= 3.21`、`ninja`、`gcc`/`g++`（C++20）、`python3` + `pyyaml` です。画像・動画 Vision を使う場合は FFmpeg 開発ヘッダ（`libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`）を導入してください。
-
-```bash
-# スクリプト・YAML 設定の静的チェック
-./tools/check.sh
-
-# 構成・ビルド（既定で搭載 RDNA4 GPU を自動検出）
-./tools/build.sh configure
-./tools/build.sh
-
-# RX 9060 XT (gfx1200) 向けや両対応ビルドを明示する場合:
-# GPU_TARGETS=gfx1200 ./tools/build.sh configure
-# GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
-
-# 単体・ランタイム CTest（14 項目）+ 変更カーネル向け r4d_selftest GPU テスト
-./tools/test.sh
-# 全カーネル対象の r4d_selftest（約 15 分）まで実行する場合:
-# ./tools/test.sh --full-gpu
-
-# OpenAI 互換サーバーを起動（http://127.0.0.1:8071/v1）
-./run.sh muse-i4r-256k          # デスクトップ併用向け 16 GB 余裕枠（Radiance 12.83 GiB）
-# ./run.sh muse-i6r-256k        # BF16 に近い精度の 256K バランス枠（Radiance 13.27 GiB）
-# ./run.sh muse-i4r-512k        # 512K 超長文枠（Radiance 13.67 GiB）
-# ./run.sh muse-i4r-512k-d0     # 最小 VRAM 枠・DFlash2 OFF（Radiance 12.54 GiB）
-
-# 総合スモークテスト（四則演算・4.7K prefix 再利用・Tool Calling・動画）
-./tools/smoke.sh muse-i4r-256k
-```
-
-`./run.sh` で動作を切り替える主な環境変数です。
-- `MODEL_PATH=/path/to/model.rad`: `.rad` ファイルのパスを直接指定します。
-- `RAD_DIR=/path/to/radiance`: 既定の `$HOME/.local/share/radiance` を変更します。
-- `VRAM_CAP_MIB=14336`: 大容量 GPU 上で 16 GB 枠をハード上限模擬します。
-- `CHECKPOINT_SLOTS=16`（または `auto`）: Prefix キャッシュのチェックポイントスロット数を上書きします（ピン留めホスト RAM 約 20〜41 MiB/スロット、VRAM 消費なし）。サブエージェントや複数セッションを併用する場合のキャッシュ追い出し対策に使えます。
-- `BACKGROUND=1`: ネイティブ実行をバックグラウンド起動します（`./run.sh logs` / `./run.sh stop` で管理）。
-- `CHECK=1`: 起動せずにモデル・テンプレートの解決パスを確認します。
-
-### 3. オプションの Docker 実行
-
-#### 方法 A: ROCm 開発イメージで `USE_DOCKER=1` を使う
-
-ネイティブ実行は `radiance/build-hip`、`USE_DOCKER=1` は `radiance/build-hip-docker` へ別々にビルドするため、切替時に CMake パスが衝突しません（旧手順で Docker ビルドした `radiance/build-hip` から移行する場合は `USE_DOCKER=1 ./tools/build.sh configure` で再構成するか `BUILD_DIR=build-hip` を指定します）。
-
-```bash
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 GPU_TARGETS="gfx1200;gfx1201" ./tools/build.sh configure
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 JOBS=8 ./tools/build.sh
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./tools/test.sh
-
-# コンテナ起動・ログ・停止
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 ./run.sh muse-i4r-256k
-USE_DOCKER=1 ./run.sh logs
-USE_DOCKER=1 ./run.sh stop
-
-# R9700 上での 16 GB ハード上限模擬スモークテスト
-USE_DOCKER=1 DOCKER_IMAGE=rocm/dev-ubuntu-24.04 VRAM_CAP_MIB=14336 MAX_VRAM_GIB=14.0 ./tools/smoke.sh muse-i4r-256k
-```
-
-#### 方法 B: 本家 `radiance/Dockerfile` からスタンドアロン実行イメージをビルド
-
-```bash
-docker buildx build -f radiance/Dockerfile \
-  --build-arg GPU_TARGETS="gfx1200;gfx1201" \
-  --build-arg JOBS=8 \
-  -t radiance-16gb:latest \
-  radiance
-```
 
 ---
 
